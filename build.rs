@@ -45,7 +45,7 @@ fn main() {
 ///      lands in (`/usr/local/lib`, `/usr/lib`, the multiarch dir).
 ///
 /// Runtime search path (DT_RUNPATH): the installed package puts the
-/// bundled `libnrsc5.so` in `/usr/lib/nrsc5-studio/`, so that is baked
+/// bundled `libnrsc5.so` in `/usr/lib/cathedral/`, so that is baked
 /// in unconditionally. For non-release (developer) builds we *also* add
 /// the workspace `bin/` directory so `cargo run` from the repo resolves
 /// the staged `.so` without `LD_LIBRARY_PATH` — that absolute dev path
@@ -75,7 +75,7 @@ fn emit_unix_nrsc5_link_search() {
     }
 
     // Runtime: the package installs the bundled .so here.
-    println!("cargo:rustc-link-arg=-Wl,-rpath,/usr/lib/nrsc5-studio");
+    println!("cargo:rustc-link-arg=-Wl,-rpath,/usr/lib/cathedral");
 
     // Developer convenience: let `cargo run` from the repo find the
     // staged bin/libnrsc5.so. Release builds (what cargo-deb /
@@ -160,7 +160,7 @@ fn embed_app_icon() {
     // code. Multiple resolutions let Windows pick the closest size for any
     // display context (Explorer small/medium/large icons, taskbar, Alt-Tab,
     // pinned shortcuts, etc.) instead of downscaling a single large image.
-    let ico_path = out_dir.join("nrsc5-studio.ico");
+    let ico_path = out_dir.join("cathedral.ico");
     let sizes: [u32; 6] = [16, 32, 48, 64, 128, 256];
     let mut icon_dir = ico::IconDir::new(ico::ResourceType::Icon);
     for size in sizes {
@@ -192,7 +192,7 @@ fn embed_app_icon() {
     // Generate a minimal Windows resource script and hand it to
     // embed-resource, which invokes `rc.exe` (MSVC) or `windres` (MinGW /
     // llvm-mingw) to produce a linkable resource object.
-    let rc_path = out_dir.join("nrsc5-studio.rc");
+    let rc_path = out_dir.join("cathedral.rc");
     let rc_contents = format!(
         "1 ICON \"{}\"\n",
         ico_path.to_string_lossy().replace('\\', "/")

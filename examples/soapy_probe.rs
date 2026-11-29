@@ -30,7 +30,7 @@ use std::io::Write;
 use std::path::PathBuf;
 use std::time::Instant;
 
-use nrsc5_studio::sdr::{Sdr, SdrConfig, SoapySdr, StreamControl};
+use cathedral::sdr::{Sdr, SdrConfig, SoapySdr, StreamControl};
 
 const SAMPLE_RATE_SPS: u32 = 1_488_375;
 

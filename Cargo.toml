@@ -1,11 +1,10 @@
 [package]
-name = "nrsc5-studio"
-version = "0.6.5"
+name = "cathedral"
+version = "0.1.0"
 edition = "2021"
 authors = ["LTCAshraven"]
 license = "MIT"
-description = "Native desktop receiver for HD Radio (NRSC-5) broadcasts with an RTL-SDR or SDRplay dongle. Runs on Windows and Linux, built on nrsc5 and SoapySDR."
-repository = "https://github.com/LTCAshraven/nrsc5-studio"
+description = "A vintage cathedral-style HD Radio (NRSC-5) and FM receiver for RTL-SDR and SDRplay, based on NRSC5 Studio."
 readme = "README.md"
 
 [features]
@@ -27,7 +26,7 @@ crossbeam-channel = "0.5"
 dirs = "6"
 eframe = { version = "0.34", features = ["persistence"] }
 egui = "0.34"
-egui_dock = { version = "0.19", features = ["serde"] }
+
 egui_extras = { version = "0.34", features = ["image", "file"] }
 image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
 libloading = "0.8"
@@ -59,7 +58,6 @@ ron = "0.8"
 rubato = { version = "0.16", default-features = false }
 rustfft = { version = "6", default-features = false }
 serde = { version = "1", features = ["derive"] }
-sha2 = "0.10"
 # v0.3.0: single unified SDR backend over libSoapySDR. Replaces the
 # direct librtlsdr binding for RTL-SDR users and brings SDRplay /
 # Airspy / HackRF / Lime / Pluto / network SDRs under one trait. The
@@ -118,7 +116,7 @@ opt-level = 3
 # Linux packaging (cargo-deb, cargo-generate-rpm)
 # ---------------------------------------------------------------------------
 # Both tools run *on a Linux host* after `cargo build --release` produces
-# `target/release/nrsc5-studio`. The .deb is built via:
+# `target/release/cathedral`. The .deb is built via:
 #   cargo install cargo-deb
 #   cargo deb --no-build
 # The .rpm is built via:
@@ -132,7 +130,7 @@ opt-level = 3
 #   - libasound2 / alsa-lib: required, cpal speaks to PulseAudio/PipeWire
 #     through ALSA's PCM abstraction on Linux
 #   The nrsc5 HD Radio decoder ships as a bundled, self-contained
-#   libnrsc5.so installed to /usr/lib/nrsc5-studio/ (built by
+#   libnrsc5.so installed to /usr/lib/cathedral/ (built by
 #   scripts/build-nrsc5-linux.sh with USE_STATIC=ON, so libusb /
 #   librtlsdr / libao / FFTW / FAAD2 are embedded). The binary finds it
 #   via an rpath baked in at link time (see build.rs); no separate
@@ -144,7 +142,7 @@ maintainer = "LTCAshraven <ltcashraven@users.noreply.github.com>"
 copyright = "2025-2026, LTCAshraven. MIT licensed."
 license-file = ["LICENSE", "0"]
 extended-description = """\
-NRSC5 Studio is a native desktop receiver for HD Radio (NRSC-5) broadcasts.
+Cathedral is a vintage-style desktop receiver for HD Radio (NRSC-5) broadcasts.
 It pairs with an RTL-SDR or SDRplay dongle and the `nrsc5` decoder library
 to deliver per-subchannel audio, station metadata, album art, traffic and
 weather data, and 96 kbps Opus session recording. The app uses egui for
@@ -157,31 +155,31 @@ depends = "$auto, libsoapysdr0.8, librtlsdr0, libasound2"
 # Debian-format changelog. cargo-deb gzips and installs as changelog.Debian.gz.
 changelog = "packaging/debian/changelog"
 assets = [
-    ["target/release/nrsc5-studio", "usr/bin/", "755"],
+    ["target/release/cathedral", "usr/bin/", "755"],
     # Bundled self-contained HD Radio decoder. Built by
     # scripts/build-nrsc5-linux.sh and staged at bin/libnrsc5.so; the
-    # binary locates it via the /usr/lib/nrsc5-studio rpath (build.rs).
-    ["bin/libnrsc5.so", "usr/lib/nrsc5-studio/libnrsc5.so", "755"],
-    ["README.md", "usr/share/doc/nrsc5-studio/README.md", "644"],
-    ["LICENSE", "usr/share/doc/nrsc5-studio/copyright", "644"],
-    ["COPYING.GPL-3.0", "usr/share/doc/nrsc5-studio/COPYING.GPL-3.0", "644"],
-    ["THIRD_PARTY_NOTICES.md", "usr/share/doc/nrsc5-studio/THIRD_PARTY_NOTICES.md", "644"],
-    ["docs/linux-install.md", "usr/share/doc/nrsc5-studio/linux-install.md", "644"],
+    # binary locates it via the /usr/lib/cathedral rpath (build.rs).
+    ["bin/libnrsc5.so", "usr/lib/cathedral/libnrsc5.so", "755"],
+    ["README.md", "usr/share/doc/cathedral/README.md", "644"],
+    ["LICENSE", "usr/share/doc/cathedral/copyright", "644"],
+    ["COPYING.GPL-3.0", "usr/share/doc/cathedral/COPYING.GPL-3.0", "644"],
+    ["THIRD_PARTY_NOTICES.md", "usr/share/doc/cathedral/THIRD_PARTY_NOTICES.md", "644"],
+    ["docs/linux-install.md", "usr/share/doc/cathedral/linux-install.md", "644"],
     # Desktop integration
-    ["packaging/linux/nrsc5-studio.desktop", "usr/share/applications/nrsc5-studio.desktop", "644"],
+    ["packaging/linux/cathedral.desktop", "usr/share/applications/cathedral.desktop", "644"],
     ["packaging/linux/io.github.ltcashraven.Nrsc5Studio.metainfo.xml", "usr/share/metainfo/io.github.ltcashraven.Nrsc5Studio.metainfo.xml", "644"],
-    ["packaging/linux/nrsc5-studio.1", "usr/share/man/man1/nrsc5-studio.1", "644"],
+    ["packaging/linux/cathedral.1", "usr/share/man/man1/cathedral.1", "644"],
     # Hicolor icon theme (6 sizes)
-    ["packaging/linux/icons/hicolor/16x16/apps/nrsc5-studio.png", "usr/share/icons/hicolor/16x16/apps/nrsc5-studio.png", "644"],
-    ["packaging/linux/icons/hicolor/32x32/apps/nrsc5-studio.png", "usr/share/icons/hicolor/32x32/apps/nrsc5-studio.png", "644"],
-    ["packaging/linux/icons/hicolor/48x48/apps/nrsc5-studio.png", "usr/share/icons/hicolor/48x48/apps/nrsc5-studio.png", "644"],
-    ["packaging/linux/icons/hicolor/64x64/apps/nrsc5-studio.png", "usr/share/icons/hicolor/64x64/apps/nrsc5-studio.png", "644"],
-    ["packaging/linux/icons/hicolor/128x128/apps/nrsc5-studio.png", "usr/share/icons/hicolor/128x128/apps/nrsc5-studio.png", "644"],
-    ["packaging/linux/icons/hicolor/256x256/apps/nrsc5-studio.png", "usr/share/icons/hicolor/256x256/apps/nrsc5-studio.png", "644"],
+    ["packaging/linux/icons/hicolor/16x16/apps/cathedral.png", "usr/share/icons/hicolor/16x16/apps/cathedral.png", "644"],
+    ["packaging/linux/icons/hicolor/32x32/apps/cathedral.png", "usr/share/icons/hicolor/32x32/apps/cathedral.png", "644"],
+    ["packaging/linux/icons/hicolor/48x48/apps/cathedral.png", "usr/share/icons/hicolor/48x48/apps/cathedral.png", "644"],
+    ["packaging/linux/icons/hicolor/64x64/apps/cathedral.png", "usr/share/icons/hicolor/64x64/apps/cathedral.png", "644"],
+    ["packaging/linux/icons/hicolor/128x128/apps/cathedral.png", "usr/share/icons/hicolor/128x128/apps/cathedral.png", "644"],
+    ["packaging/linux/icons/hicolor/256x256/apps/cathedral.png", "usr/share/icons/hicolor/256x256/apps/cathedral.png", "644"],
     # US base map used by the weather radar overlay processor. Without
     # this file `WeatherMap::make_base_map` never produces a cropped
     # basemap and every DWRO overlay is dropped silently.
-    ["res/map.png", "usr/share/nrsc5-studio/map.png", "644"],
+    ["res/map.png", "usr/share/cathedral/map.png", "644"],
 ]
 
 [package.metadata.generate-rpm]
@@ -189,28 +187,28 @@ license = "MIT"
 release = "1"
 summary = "Native desktop receiver for HD Radio (NRSC-5) broadcasts"
 assets = [
-    { source = "target/release/nrsc5-studio", dest = "/usr/bin/nrsc5-studio", mode = "755" },
+    { source = "target/release/cathedral", dest = "/usr/bin/cathedral", mode = "755" },
     # Bundled self-contained HD Radio decoder (see build-nrsc5-linux.sh).
-    { source = "bin/libnrsc5.so", dest = "/usr/lib/nrsc5-studio/libnrsc5.so", mode = "755" },
-    { source = "README.md", dest = "/usr/share/doc/nrsc5-studio/README.md", mode = "644", doc = true },
-    { source = "CHANGELOG.md", dest = "/usr/share/doc/nrsc5-studio/CHANGELOG.md", mode = "644", doc = true },
-    { source = "LICENSE", dest = "/usr/share/doc/nrsc5-studio/LICENSE", mode = "644", doc = true },
-    { source = "COPYING.GPL-3.0", dest = "/usr/share/doc/nrsc5-studio/COPYING.GPL-3.0", mode = "644", doc = true },
-    { source = "THIRD_PARTY_NOTICES.md", dest = "/usr/share/doc/nrsc5-studio/THIRD_PARTY_NOTICES.md", mode = "644", doc = true },
-    { source = "docs/linux-install.md", dest = "/usr/share/doc/nrsc5-studio/linux-install.md", mode = "644", doc = true },
+    { source = "bin/libnrsc5.so", dest = "/usr/lib/cathedral/libnrsc5.so", mode = "755" },
+    { source = "README.md", dest = "/usr/share/doc/cathedral/README.md", mode = "644", doc = true },
+    { source = "CHANGELOG.md", dest = "/usr/share/doc/cathedral/CHANGELOG.md", mode = "644", doc = true },
+    { source = "LICENSE", dest = "/usr/share/doc/cathedral/LICENSE", mode = "644", doc = true },
+    { source = "COPYING.GPL-3.0", dest = "/usr/share/doc/cathedral/COPYING.GPL-3.0", mode = "644", doc = true },
+    { source = "THIRD_PARTY_NOTICES.md", dest = "/usr/share/doc/cathedral/THIRD_PARTY_NOTICES.md", mode = "644", doc = true },
+    { source = "docs/linux-install.md", dest = "/usr/share/doc/cathedral/linux-install.md", mode = "644", doc = true },
     # Desktop integration
-    { source = "packaging/linux/nrsc5-studio.desktop", dest = "/usr/share/applications/nrsc5-studio.desktop", mode = "644" },
+    { source = "packaging/linux/cathedral.desktop", dest = "/usr/share/applications/cathedral.desktop", mode = "644" },
     { source = "packaging/linux/io.github.ltcashraven.Nrsc5Studio.metainfo.xml", dest = "/usr/share/metainfo/io.github.ltcashraven.Nrsc5Studio.metainfo.xml", mode = "644" },
-    { source = "packaging/linux/nrsc5-studio.1", dest = "/usr/share/man/man1/nrsc5-studio.1", mode = "644" },
+    { source = "packaging/linux/cathedral.1", dest = "/usr/share/man/man1/cathedral.1", mode = "644" },
     # Hicolor icon theme (6 sizes)
-    { source = "packaging/linux/icons/hicolor/16x16/apps/nrsc5-studio.png", dest = "/usr/share/icons/hicolor/16x16/apps/nrsc5-studio.png", mode = "644" },
-    { source = "packaging/linux/icons/hicolor/32x32/apps/nrsc5-studio.png", dest = "/usr/share/icons/hicolor/32x32/apps/nrsc5-studio.png", mode = "644" },
-    { source = "packaging/linux/icons/hicolor/48x48/apps/nrsc5-studio.png", dest = "/usr/share/icons/hicolor/48x48/apps/nrsc5-studio.png", mode = "644" },
-    { source = "packaging/linux/icons/hicolor/64x64/apps/nrsc5-studio.png", dest = "/usr/share/icons/hicolor/64x64/apps/nrsc5-studio.png", mode = "644" },
-    { source = "packaging/linux/icons/hicolor/128x128/apps/nrsc5-studio.png", dest = "/usr/share/icons/hicolor/128x128/apps/nrsc5-studio.png", mode = "644" },
-    { source = "packaging/linux/icons/hicolor/256x256/apps/nrsc5-studio.png", dest = "/usr/share/icons/hicolor/256x256/apps/nrsc5-studio.png", mode = "644" },
+    { source = "packaging/linux/icons/hicolor/16x16/apps/cathedral.png", dest = "/usr/share/icons/hicolor/16x16/apps/cathedral.png", mode = "644" },
+    { source = "packaging/linux/icons/hicolor/32x32/apps/cathedral.png", dest = "/usr/share/icons/hicolor/32x32/apps/cathedral.png", mode = "644" },
+    { source = "packaging/linux/icons/hicolor/48x48/apps/cathedral.png", dest = "/usr/share/icons/hicolor/48x48/apps/cathedral.png", mode = "644" },
+    { source = "packaging/linux/icons/hicolor/64x64/apps/cathedral.png", dest = "/usr/share/icons/hicolor/64x64/apps/cathedral.png", mode = "644" },
+    { source = "packaging/linux/icons/hicolor/128x128/apps/cathedral.png", dest = "/usr/share/icons/hicolor/128x128/apps/cathedral.png", mode = "644" },
+    { source = "packaging/linux/icons/hicolor/256x256/apps/cathedral.png", dest = "/usr/share/icons/hicolor/256x256/apps/cathedral.png", mode = "644" },
     # US base map used by the weather radar overlay processor.
-    { source = "res/map.png", dest = "/usr/share/nrsc5-studio/map.png", mode = "644" },
+    { source = "res/map.png", dest = "/usr/share/cathedral/map.png", mode = "644" },
 ]
 
 # Fedora package names: SoapySDR (capitalized), rtl-sdr (provides

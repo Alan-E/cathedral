@@ -961,7 +961,7 @@ mod tests {
 /// exe_dir/res/, cwd/res/, and walk up from exe_dir for dev builds
 /// (target/x86_64-.../debug/ → project root). Prefer map2x.png when present,
 /// then fall back to map.png. On Unix, also check the standard FHS install
-/// locations the Linux packages use (`/usr/share/nrsc5-studio/map.png`, etc.)
+/// locations the Linux packages use (`/usr/share/cathedral/map.png`, etc.)
 /// so a system-installed build can find the basemap without relying on $PWD.
 fn find_map_file() -> Option<PathBuf> {
     let names = [
@@ -1005,7 +1005,7 @@ fn find_map_file() -> Option<PathBuf> {
     }
 
     // 3. Unix install locations. The Linux .deb and .rpm install the
-    // basemap to `/usr/share/nrsc5-studio/map.png` (see Cargo.toml
+    // basemap to `/usr/share/cathedral/map.png` (see Cargo.toml
     // `[package.metadata.deb]` and `[package.metadata.generate-rpm]`
     // asset lists). Also honour `XDG_DATA_DIRS` (colon-separated)
     // and `/usr/local/share` so users who install from source land
@@ -1022,7 +1022,7 @@ fn find_map_file() -> Option<PathBuf> {
         data_dirs.push(PathBuf::from("/usr/share"));
         for base in data_dirs {
             for name in ["map2x.png", "map.png"] {
-                let candidate = base.join("nrsc5-studio").join(name);
+                let candidate = base.join("cathedral").join(name);
                 if candidate.exists() {
                     return Some(candidate);
                 }

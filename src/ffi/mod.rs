@@ -814,6 +814,27 @@ impl Nrsc5Process {
         self.active_speaker
     }
 
+    /// Switch between `Automatic` and `AnalogOnly` on the running
+    /// stream without a restart. Both modes run the analog demod, and
+    /// which source reaches the speakers is decided by the handoff
+    /// gate, so flipping its flag is enough. Returns `false` (caller
+    /// must restart) when no analog thread is running or either side
+    /// of the change is `DigitalOnly`.
+    pub fn set_analog_mode_live(
+        &mut self,
+        from: crate::config::AnalogFallbackMode,
+        to: crate::config::AnalogFallbackMode,
+    ) -> bool {
+        use crate::config::AnalogFallbackMode::DigitalOnly;
+        if self.analog_thread.is_none() || from == DigitalOnly || to == DigitalOnly {
+            return false;
+        }
+        self.analog_handoff
+            .set_analog_only(to == crate::config::AnalogFallbackMode::AnalogOnly);
+        self.last_analog_fallback_mode = Some(to);
+        true
+    }
+
     /// Route `program`'s decoded PCM to the speakers. The previous
     /// active speaker (if any) stays decoded in the background; its
     /// ring is drained-and-discarded by the router.
@@ -1431,7 +1452,7 @@ impl Nrsc5Process {
                 ppm_correction as f32,
             );
             // Phase 2c: open a fresh trace log for this tune so the
-            // user can tail %LOCALAPPDATA%\nrsc5-studio\agc-trace.log
+            // user can tail %LOCALAPPDATA%\cathedral\agc-trace.log
             // and watch the controller live regardless of how the exe
             // is launched (the GUI subsystem detaches stdio).
             agc_log_start(&format!(
@@ -1634,7 +1655,6 @@ impl Nrsc5Process {
                 if let Some(sink) = analog_sink {
                     let handoff = self.analog_handoff.clone();
                     let evt_tx_for_analog = evt_tx.clone();
-                    let analog_mode = analog_fallback_mode;
                     let analog_stereo = analog_fallback_stereo;
                     let analog_rds_enabled = analog_fallback_rds_enabled;
                     Some(std::thread::spawn(move || {
@@ -1660,14 +1680,14 @@ impl Nrsc5Process {
                                     // resumes once HD has been silent for
                                     // the handoff window (AGC still
                                     // searching, or sync lost).
-                                    let hd_owns = if analog_mode
-                                        == crate::config::AnalogFallbackMode::AnalogOnly
-                                    {
+                                    // Read the live flag (not the start-up mode)
+                                    // so FM/HD can be switched mid-stream.
+                                    let hd_owns = if handoff.is_analog_only() {
                                         false
                                     } else {
                                         handoff.suppress_analog(HD_HANDOFF_WINDOW_MS)
                                     };
-                                    for pair in payload.chunks_exact(2) {
+                                    for pair in payload.as_chunks::<2>().0 {
                                         let i = (pair[0] as f32 - 127.5) / 127.5;
                                         let q = (pair[1] as f32 - 127.5) / 127.5;
                                         if let Some([l, r]) = demod.push_complex(i, q) {
@@ -1917,7 +1937,7 @@ impl Nrsc5Process {
                         // stderr (for the rare case the user got
                         // stdio attached) and to the AGC log file
                         // (the reliable channel — read with
-                        // `Get-Content -Wait %LOCALAPPDATA%\nrsc5-studio\agc-trace.log`).
+                        // `Get-Content -Wait %LOCALAPPDATA%\cathedral\agc-trace.log`).
                         let best_str = snap
                             .best_mer
                             .map(|m| format!("{:.2}", m))

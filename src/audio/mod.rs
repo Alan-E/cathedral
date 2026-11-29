@@ -276,6 +276,12 @@ impl AnalogHandoff {
         self.analog_only.store(analog_only, Ordering::Relaxed);
     }
 
+    /// Current analog-only flag. Read by the analog demod thread on
+    /// every batch so the mode can be flipped while streaming.
+    pub fn is_analog_only(&self) -> bool {
+        self.analog_only.load(Ordering::Relaxed)
+    }
+
     /// True when the HD speaker path is allowed to feed the sink:
     /// the gain stage is trustworthy (AGC settled / bailed, or no
     /// search running), the decoder is currently locked, and the

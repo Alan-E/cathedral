@@ -8,11 +8,10 @@
 use crate::collage::CollageEngine;
 use crate::config::{load_config, save_config, AppConfig};
 use crate::ffi::{Nrsc5Process, NrscEvent};
-use crate::gui::dock::{DockTab, DockViewer, UiCommand};
+use crate::gui::commands::UiCommand;
 use crate::gui::state::{AppState, ArtTile, NowPlayingImageMode};
 use crate::maps::{TrafficMap, WeatherMap};
 use chrono::{Local, Utc};
-use egui_dock::{DockArea, DockState, NodeIndex, NodePath, SurfaceIndex};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::hash::{Hash, Hasher};
 use std::path::PathBuf;
@@ -201,55 +200,8 @@ struct ArtEntry {
     album: String,
 }
 
-/// Bookkeeping that lets us put a closed panel back where it lived.
-///
-/// On every frame we record where each open tab is, and diff before/after
-/// the dock area is shown. Tabs that disappeared are tracked here so that the
-/// next click on the toolbar puts them back in (roughly) the same spot.
-#[derive(Debug, Clone, Default)]
-struct ClosedTabInfo {
-    /// Exact leaf the tab lived in when it was closed.
-    location: Option<NodePath>,
-    /// Other tabs that shared the same leaf — first-tier fallback anchor.
-    leaf_mates: Vec<DockTab>,
-    /// Other tabs in the same surface (window) — second-tier fallback anchor.
-    surface_mates: Vec<DockTab>,
-}
-
-/// Snapshot of where every open tab currently lives, used for frame-to-frame
-/// diffing so we can detect tabs that disappeared from the dock state.
-#[derive(Debug, Default)]
-struct LayoutSnapshot {
-    tabs: HashMap<DockTab, NodePath>,
-    leaves: HashMap<(SurfaceIndex, NodeIndex), Vec<DockTab>>,
-    surfaces: HashMap<SurfaceIndex, Vec<DockTab>>,
-}
-
-impl LayoutSnapshot {
-    fn build(state: &DockState<DockTab>) -> Self {
-        let mut snap = LayoutSnapshot::default();
-        for (path, tab) in state.iter_all_tabs() {
-            let np = NodePath {
-                surface: path.surface,
-                node: path.node,
-            };
-            snap.tabs.insert(tab.clone(), np);
-            snap.leaves
-                .entry((path.surface, path.node))
-                .or_default()
-                .push(tab.clone());
-            snap.surfaces
-                .entry(path.surface)
-                .or_default()
-                .push(tab.clone());
-        }
-        snap
-    }
-}
-
 pub struct Nrsc5App {
     app_state: AppState,
-    dock_state: DockState<DockTab>,
     config: AppConfig,
     nrsc5: Option<Nrsc5Process>,
     /// Background thread for retune (kill old process + start new).
@@ -304,14 +256,8 @@ pub struct Nrsc5App {
     /// Last time we pruned stale raw LOT dumps from the AAS scratch dir.
     /// Throttled so we don't scan the directory every UI frame.
     last_aas_prune_at: Option<Instant>,
-    /// Where each recently-closed panel used to live, so re-opening it from
-    /// the toolbar restores it to (roughly) the same spot.
-    closed_tab_locations: HashMap<DockTab, ClosedTabInfo>,
-    /// Layout snapshot from the previous frame, used to detect tabs that
-    /// were closed via the dock area's own "X" button.
-    prev_layout: LayoutSnapshot,
     /// 24-hour rolling song log. Survives restarts via RON file under
-    /// `%LOCALAPPDATA%\nrsc5-studio\play-log.ron`.
+    /// `%LOCALAPPDATA%\cathedral\play-log.ron`.
     play_log: crate::play_log::PlayLog,
     /// Unix-millis timestamp of the last new-play cover event. Used to
     /// gate play-log pushes from the metadata handler so station slogans
@@ -332,6 +278,17 @@ pub struct Nrsc5App {
     /// is drained from `sdr_probe_rx`. Prevents stacking multiple
     /// probes if one runs longer than the throttle interval.
     sdr_probe_in_flight: bool,
+    /// Set at launch when `config.auto_start_on_launch` is on; consumed
+    /// by the first SDR presence probe result, which issues a single
+    /// `UiCommand::Start` if a device is present. Waiting for the probe
+    /// keeps the Start from racing the probe's Soapy enumeration.
+    auto_start_pending: bool,
+    /// View-local state for the Cathedral radio face.
+    face: crate::gui::face::FaceState,
+    /// Set once the window has been sized to the cabinet at launch.
+    window_sized: bool,
+    /// Frames spent waiting for the monitor size before giving up.
+    window_size_wait: u32,
     /// Background SDR device-refresh work. The Settings modal opens
     /// immediately and the refresh result is applied on the next UI
     /// frame once the worker finishes.
@@ -351,17 +308,6 @@ impl Nrsc5App {
             save_config(&config);
         }
         Self::apply_theme(&cc.egui_ctx, config.dark_mode);
-        // Restore the user's saved dock layout (their panel arrangement,
-        // including any floating windows) if one is persisted and still
-        // parses; otherwise fall back to the curated default. A saved
-        // layout that fails to deserialize (e.g. after an egui_dock schema
-        // change) is silently discarded so a stale layout can't brick
-        // startup.
-        let dock_state = cc
-            .storage
-            .and_then(|s| eframe::get_value::<DockState<DockTab>>(s, DOCK_LAYOUT_KEY))
-            .unwrap_or_else(default_dock_state);
-
         let (nrsc5, nrsc5_status) = match Nrsc5Process::new() {
             Ok(backend) => {
                 let version = backend.version();
@@ -374,6 +320,7 @@ impl Nrsc5App {
         // every time the piped path starts. Done once at app startup
         // (and again when the backend is recreated on a config switch).
         let spectrum_tap = crate::dsp::SpectrumTap::new(1_488_375.0);
+        let auto_start_pending = config.auto_start_on_launch;
         let smoothing_alpha = config.spectrum_smoothing_alpha.clamp(0.1, 1.0);
         let effective_alpha = if config.spectrum_smoothing_enabled {
             smoothing_alpha
@@ -458,7 +405,6 @@ impl Nrsc5App {
                 spectrum_smoothing_alpha: smoothing_alpha,
                 ..AppState::default()
             },
-            dock_state,
             config,
             nrsc5,
             retune_task: None,
@@ -478,8 +424,6 @@ impl Nrsc5App {
             art_dirty: false,
             last_art_rebuild_at: None,
             last_aas_prune_at: None,
-            closed_tab_locations: HashMap::new(),
-            prev_layout: LayoutSnapshot::default(),
             play_log: {
                 let mut log = crate::play_log::PlayLog::load();
                 log.set_retention_hours(play_log_retention_hours);
@@ -489,6 +433,10 @@ impl Nrsc5App {
             sdr_probe_tx,
             sdr_probe_rx,
             sdr_probe_in_flight: false,
+            auto_start_pending,
+            face: Default::default(),
+            window_sized: false,
+            window_size_wait: 0,
             sdr_refresh_tx,
             sdr_refresh_rx,
             sdr_refresh_in_flight: false,
@@ -669,199 +617,20 @@ impl eframe::App for Nrsc5App {
             }
         }
 
-        // --- Hidden dev helper: capture the current dock layout ----------
-        // Ctrl+Shift+D serializes the live dock layout to
-        // `dock-layout-dump.ron` in the working directory so a hand-tuned
-        // arrangement can be captured and baked in as the default. Arrange
-        // the panels as *docked* splits (drag tabs into position rather than
-        // popping out floating windows) so the captured layout stays
-        // single-surface — that keeps it resolution-independent and avoids
-        // the egui_dock startup layer-id assert on restore.
-        {
-            let dump = egui::KeyboardShortcut::new(
-                egui::Modifiers::CTRL | egui::Modifiers::SHIFT,
-                egui::Key::D,
+        self.fit_window_to_view(ui.ctx());
+        let commands = {
+            let mut cmds = Vec::new();
+            let busy = self.retune_task.is_some();
+            crate::gui::face::show(
+                ui,
+                &mut self.app_state,
+                &self.config.presets,
+                &mut self.face,
+                busy,
+                &mut cmds,
             );
-            if ui.ctx().input_mut(|i| i.consume_shortcut(&dump)) {
-                match ron::ser::to_string_pretty(
-                    &self.dock_state,
-                    ron::ser::PrettyConfig::default(),
-                ) {
-                    Ok(s) => {
-                        let path = std::env::current_dir()
-                            .unwrap_or_default()
-                            .join("dock-layout-dump.ron");
-                        match std::fs::write(&path, &s) {
-                            Ok(()) => {
-                                eprintln!("[layout] dumped dock layout to {}", path.display())
-                            }
-                            Err(e) => eprintln!("[layout] dump write failed: {e}"),
-                        }
-                    }
-                    Err(e) => eprintln!("[layout] dump serialize failed: {e}"),
-                }
-            }
-        }
-
-        // Collect commands emitted by top-bar buttons (hamburger menu
-        // items, the SDR chip) so they get processed by the same
-        // dispatch loop as commands emitted by the dock panels. Declared
-        // here so the closure below can push into it.
-        let mut commands_from_top_bar: Vec<UiCommand> = Vec::new();
-        // `horizontal_wrapped` so the strip can flow onto a second
-        // line when the window is narrower than ~1600px instead of
-        // clipping panel buttons off the right edge (which would
-        // strand the user with no way to reopen closed panels).
-        ui.horizontal_wrapped(|ui| {
-            // Theme toggle stays at the very left as the most-used
-            // single-purpose button.
-            let mut menu_commands: Vec<UiCommand> = Vec::new();
-            let theme_icon = if self.app_state.dark_mode {
-                "☀"
-            } else {
-                "🌙"
-            };
-            if ui
-                .button(egui::RichText::new(theme_icon).size(18.0))
-                .on_hover_text("Toggle light/dark theme")
-                .clicked()
-            {
-                self.app_state.dark_mode = !self.app_state.dark_mode;
-                Self::apply_theme(ui.ctx(), self.app_state.dark_mode);
-                self.config.dark_mode = self.app_state.dark_mode;
-                save_config(&self.config);
-            }
-
-            // Hamburger menu — top-bar entry point for app-wide actions
-            // that don't deserve a permanent slot (SDR Settings, About,
-            // Reset Layout, etc.). Sits between the theme toggle and
-            // the "NRSC5 Studio" title so it's always in roughly the
-            // same screen position regardless of window width.
-            ui.menu_button(egui::RichText::new("☰").size(18.0), |ui| {
-                ui.set_min_width(200.0);
-                if ui.button("\u{2699}  Settings...").clicked() {
-                    menu_commands.push(UiCommand::ShowSdrSettings);
-                    ui.close_menu();
-                }
-                ui.separator();
-                if ui.button("\u{21BA}  Reset Panel Layout").clicked() {
-                    self.dock_state = default_dock_state();
-                    ui.close_menu();
-                }
-                // Phase 3 (v0.4.0): expose the gain cache as a
-                // wipeable resource. Entry shows the current entry
-                // count as a parenthetical so the user can tell at a
-                // glance whether the action would do anything. The
-                // count comes from the live Nrsc5Process; when the
-                // backend isn't initialized yet we hide the entry
-                // entirely rather than show "(0 entries)".
-                if let Some(count) = self.nrsc5.as_ref().map(|p| p.gain_cache_len()) {
-                    if count > 0 {
-                        let label = format!(
-                            "\u{1F5D1}  Clear gain cache\u{2026}  ({} {})",
-                            count,
-                            if count == 1 { "entry" } else { "entries" },
-                        );
-                        if ui.button(label).clicked() {
-                            menu_commands.push(UiCommand::ClearGainCache);
-                            ui.close_menu();
-                        }
-                    }
-                }
-                ui.separator();
-                if ui.button("\u{2139}  About NRSC5 Studio...").clicked() {
-                    menu_commands.push(UiCommand::ShowAbout);
-                    ui.close_menu();
-                }
-            });
-
-            ui.separator();
-            ui.label(
-                egui::RichText::new("NRSC5 Studio")
-                    .strong()
-                    .color(crate::gui::accent_color(self.app_state.dark_mode)),
-            );
-            ui.separator();
-            ui.label(
-                egui::RichText::new(format!("{:.1} MHz", self.app_state.frequency_mhz)).monospace(),
-            );
-            ui.separator();
-            // Active SDR device chip — clickable shortcut to the SDR
-            // Settings modal. Shows just the driver key in the top bar
-            // to keep the space tight; full label is in the modal.
-            let sdr_chip_text = format!("\u{1F4E1} {}", self.config.sdr.chip_label());
-            if ui
-                .button(egui::RichText::new(sdr_chip_text).monospace())
-                .on_hover_text("Open Settings (transport • device • gain • display • recording)")
-                .clicked()
-            {
-                menu_commands.push(UiCommand::ShowSdrSettings);
-            }
-            ui.separator();
-            let status_color = if self.app_state.is_streaming {
-                egui::Color32::from_rgb(80, 220, 120)
-            } else {
-                egui::Color32::from_gray(140)
-            };
-            let status_resp =
-                ui.label(egui::RichText::new(&self.app_state.nrsc5_status).color(status_color));
-            if let Some(version) = self.nrsc5.as_ref().map(|n| n.version()) {
-                status_resp.on_hover_text(version);
-            }
-            ui.separator();
-
-            // Panel toggle buttons. Selected state indicates the panel is
-            // currently open in the dock; clicking a closed panel restores it
-            // to its previous location (when possible), clicking an open one
-            // focuses it.
-            for tab in DockTab::ALL {
-                let is_open = self.dock_state.find_tab(&tab).is_some();
-                let label = tab.toolbar_label();
-                let response = ui.selectable_label(is_open, label);
-                if response.clicked() {
-                    if let Some(loc) = self.dock_state.find_tab(&tab) {
-                        let _ = self.dock_state.set_active_tab(loc);
-                    } else {
-                        self.reopen_tab(tab);
-                    }
-                }
-            }
-
-            // Reset-layout button, inline (no right-alignment
-            // wrapper — that fights with `horizontal_wrapped`
-            // because a wrapping row has no fixed right edge).
-            if ui
-                .button("↺")
-                .on_hover_text("Reset panel layout to default")
-                .clicked()
-            {
-                self.dock_state = default_dock_state();
-            }
-
-            // Queue menu commands for processing in the existing dispatch
-            // loop below so handler logic stays in one place.
-            for cmd in menu_commands {
-                commands_from_top_bar.push(cmd);
-            }
-        });
-        ui.separator();
-
-        let mut commands = commands_from_top_bar;
-        let mut viewer = DockViewer {
-            app_state: &mut self.app_state,
-            commands: &mut commands,
-            presets: &self.config.presets,
-            play_log: &self.play_log,
+            cmds
         };
-        // Snapshot the layout before show_inside so we can detect tabs that
-        // the user closes via the "X" button in this frame.
-        let pre_layout = LayoutSnapshot::build(&self.dock_state);
-        DockArea::new(&mut self.dock_state)
-            .style(egui_dock::Style::from_egui(ui.style()))
-            .show_inside(ui, &mut viewer);
-        let post_layout = LayoutSnapshot::build(&self.dock_state);
-        self.record_closures(&pre_layout, &post_layout);
-        self.prev_layout = post_layout;
 
         for command in commands {
             self.handle_command(command);
@@ -904,11 +673,7 @@ impl eframe::App for Nrsc5App {
         self.maybe_prune_aas_scratch();
     }
 
-    fn save(&mut self, storage: &mut dyn eframe::Storage) {
-        // Persist the dock layout so the user's panel arrangement (docked
-        // splits and floating windows alike) survives restarts. eframe
-        // flushes `storage` after this returns.
-        eframe::set_value(storage, DOCK_LAYOUT_KEY, &self.dock_state);
+    fn save(&mut self, _storage: &mut dyn eframe::Storage) {
         // Flush runtime state to the TOML config too, so a crash or
         // Task-Manager kill doesn't lose the user's last frequency,
         // subchannel, theme, volume, or mute state. eframe calls save()
@@ -950,86 +715,6 @@ impl Nrsc5App {
         self.config.muted = self.app_state.muted;
     }
 
-    /// Record any tabs that existed in `pre` but are missing from `post`.
-    /// Their previous location and neighbours are stashed so the next click
-    /// on the panel toolbar can restore them to (roughly) the same spot.
-    fn record_closures(&mut self, pre: &LayoutSnapshot, post: &LayoutSnapshot) {
-        for (tab, np) in &pre.tabs {
-            if post.tabs.contains_key(tab) {
-                continue;
-            }
-            let leaf_mates: Vec<DockTab> = pre
-                .leaves
-                .get(&(np.surface, np.node))
-                .map(|v| v.iter().filter(|t| *t != tab).cloned().collect())
-                .unwrap_or_default();
-            let surface_mates: Vec<DockTab> = pre
-                .surfaces
-                .get(&np.surface)
-                .map(|v| v.iter().filter(|t| *t != tab).cloned().collect())
-                .unwrap_or_default();
-            self.closed_tab_locations.insert(
-                tab.clone(),
-                ClosedTabInfo {
-                    location: Some(*np),
-                    leaf_mates,
-                    surface_mates,
-                },
-            );
-        }
-        // Drop bookkeeping for any tab that has since reappeared.
-        for tab in post.tabs.keys() {
-            self.closed_tab_locations.remove(tab);
-        }
-    }
-
-    /// Push `tab` back into the dock state, preferring its previous location.
-    /// Falls back through several heuristics so the panel comes back near
-    /// where it was even after intervening layout changes.
-    fn reopen_tab(&mut self, tab: DockTab) {
-        let info = self.closed_tab_locations.remove(&tab).unwrap_or_default();
-
-        // 1) Exact previous leaf, if it still exists.
-        if let Some(np) = info.location {
-            let still_alive = self
-                .dock_state
-                .iter_all_tabs()
-                .any(|(p, _)| p.surface == np.surface && p.node == np.node);
-            if still_alive {
-                self.dock_state.set_focused_node_and_surface(np);
-                self.dock_state.push_to_focused_leaf(tab);
-                return;
-            }
-        }
-
-        // 2) Any former leaf-mate that's still around.
-        for mate in &info.leaf_mates {
-            if let Some(path) = self.dock_state.find_tab(mate) {
-                self.dock_state.set_focused_node_and_surface(NodePath {
-                    surface: path.surface,
-                    node: path.node,
-                });
-                self.dock_state.push_to_focused_leaf(tab);
-                return;
-            }
-        }
-
-        // 3) Any tab from the same surface that's still around.
-        for mate in &info.surface_mates {
-            if let Some(path) = self.dock_state.find_tab(mate) {
-                self.dock_state.set_focused_node_and_surface(NodePath {
-                    surface: path.surface,
-                    node: path.node,
-                });
-                self.dock_state.push_to_focused_leaf(tab);
-                return;
-            }
-        }
-
-        // 4) Last resort: focused leaf.
-        self.dock_state.push_to_focused_leaf(tab);
-    }
-
     /// Extend egui's default font fallback chain so glyphs that ship in
     /// `Hack-Regular.ttf` (geometric shapes like `\u{25CF}` / `\u{25CB}`,
     /// math arrows, etc.) also render in `FontFamily::Proportional`
@@ -1049,6 +734,7 @@ impl Nrsc5App {
                 chain.push("Hack".to_owned());
             }
         }
+        crate::gui::face::register_fonts(&mut fonts);
         ctx.set_fonts(fonts);
     }
 
@@ -1115,6 +801,45 @@ impl Nrsc5App {
         style.spacing.button_padding = egui::vec2(8.0, 3.0);
         style.spacing.window_margin = egui::Margin::same(8);
         ctx.set_global_style(style);
+    }
+
+    /// Size the window once at launch to the cabinet's 680:1000
+    /// proportions (as tall as fits, up to 1000 points). Waits a few
+    /// frames for the monitor size.
+    fn fit_window_to_view(&mut self, ctx: &egui::Context) {
+        if self.window_sized {
+            return;
+        }
+        let (monitor, outer) = ctx.input(|i| (i.viewport().monitor_size, i.viewport().outer_rect));
+        let monitor = match monitor {
+            Some(m) if m.x > 0.0 && m.y > 0.0 => m,
+            _ if self.window_size_wait < 30 => {
+                self.window_size_wait += 1;
+                ctx.request_repaint();
+                return;
+            }
+            _ => egui::vec2(1920.0, 1080.0),
+        };
+        // Leave room for the title bar and taskbar.
+        let avail_h = monitor.y - 90.0;
+        let h = avail_h.clamp(500.0, 1000.0);
+        let size = egui::vec2((h * 0.68).round(), h.round());
+        let min = egui::vec2(340.0, 500.0);
+        ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(false));
+        ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(min));
+        ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(size));
+        // Pull the window up if its bottom would sit under the taskbar
+        // (90 points covers the title bar plus a typical taskbar).
+        if let Some(r) = outer {
+            if r.top() + size.y + 90.0 > monitor.y {
+                let y = (monitor.y - size.y - 90.0).max(0.0);
+                ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(egui::pos2(
+                    r.left(),
+                    y,
+                )));
+            }
+        }
+        self.window_sized = true;
     }
 
     fn update_runtime_metrics(&mut self) {
@@ -1232,6 +957,21 @@ impl Nrsc5App {
             } else {
                 self.app_state.sdr_probe_available = false;
                 self.app_state.sdr_present = true;
+            }
+
+            // Auto-start on launch: act once, on the first probe result.
+            if self.auto_start_pending {
+                self.auto_start_pending = false;
+                if self.app_state.is_streaming {
+                    // Already started by the user; nothing to do.
+                } else if self.app_state.sdrplay_service_stopped {
+                    self.app_state.nrsc5_status =
+                        "auto-start skipped: SDRplay API service is not running".to_string();
+                } else if !self.app_state.sdr_present {
+                    self.app_state.nrsc5_status = "auto-start skipped: no SDR detected".to_string();
+                } else {
+                    self.handle_command(UiCommand::Start);
+                }
             }
         }
 
@@ -3262,6 +3002,10 @@ impl Nrsc5App {
                 self.config.collage_secondary_click_fallback = enabled;
                 save_config(&self.config);
             }
+            UiCommand::SetAutoStartOnLaunch(enabled) => {
+                self.config.auto_start_on_launch = enabled;
+                save_config(&self.config);
+            }
             UiCommand::SetGainMode(mode) => {
                 if self.config.gain_mode == mode {
                     self.app_state.gain_mode = mode;
@@ -3324,9 +3068,25 @@ impl Nrsc5App {
                     self.app_state.analog_fallback_mode = mode;
                     return;
                 }
+                let previous = self.config.analog_fallback_mode;
                 self.config.analog_fallback_mode = mode;
                 self.app_state.analog_fallback_mode = mode;
                 save_config(&self.config);
+                let switched_live = self.app_state.is_streaming
+                    && self
+                        .nrsc5
+                        .as_mut()
+                        .map(|n| n.set_analog_mode_live(previous, mode))
+                        .unwrap_or(false);
+                if switched_live {
+                    self.app_state.nrsc5_status = match mode {
+                        crate::config::AnalogFallbackMode::AnalogOnly => {
+                            "switched to analog FM".to_string()
+                        }
+                        _ => "switched to HD (analog fallback on)".to_string(),
+                    };
+                    return;
+                }
                 if self.app_state.is_streaming {
                     self.app_state.nrsc5_status = match mode {
                         crate::config::AnalogFallbackMode::DigitalOnly => {
@@ -4439,6 +4199,24 @@ impl Nrsc5App {
         show_hd5_hd8: bool,
         collage_secondary_click_fallback: bool,
     ) {
+        ui.heading("Startup");
+        ui.add_space(4.0);
+
+        let mut auto_start = self.config.auto_start_on_launch;
+        let auto_start_resp = ui.checkbox(&mut auto_start, "Start the tuner when the app opens");
+        ui.label(
+            egui::RichText::new(
+                "Tunes the last-used frequency and HD program as soon as \
+                 an SDR is detected, without pressing Start.",
+            )
+            .small()
+            .color(egui::Color32::from_gray(140)),
+        );
+        if auto_start_resp.changed() {
+            commands.push(UiCommand::SetAutoStartOnLaunch(auto_start));
+        }
+
+        ui.add_space(12.0);
         ui.heading("Program selector");
         ui.add_space(4.0);
 
@@ -4661,7 +4439,7 @@ impl Nrsc5App {
             .show(ctx, |ui| {
                 ui.vertical_centered(|ui| {
                     ui.heading(
-                        egui::RichText::new("NRSC5 Studio")
+                        egui::RichText::new("Cathedral")
                             .color(crate::gui::accent_color(self.app_state.dark_mode)),
                     );
                     ui.label(
@@ -4674,9 +4452,9 @@ impl Nrsc5App {
                 ui.add_space(8.0);
 
                 ui.label(
-                    "A native Windows HD Radio receiver and station explorer, \
-                     built on the open-source nrsc5 demodulator and the \
-                     SoapySDR backend.",
+                    "A vintage cathedral-style HD Radio and FM receiver, \
+                     based on NRSC5 Studio and built on the open-source \
+                     nrsc5 demodulator and the SoapySDR backend.",
                 );
                 ui.add_space(8.0);
 
@@ -4688,9 +4466,9 @@ impl Nrsc5App {
                         ui.label("GPL-3.0-or-later (matches nrsc5)");
                         ui.end_row();
 
-                        ui.label(egui::RichText::new("Project").strong());
+                        ui.label(egui::RichText::new("Based on").strong());
                         ui.hyperlink_to(
-                            "github.com/LTCAshraven/nrsc5-studio",
+                            "NRSC5 Studio by LTCAshraven",
                             "https://github.com/LTCAshraven/nrsc5-studio",
                         );
                         ui.end_row();
@@ -5057,64 +4835,6 @@ fn restore_art_history(
         .collect();
 
     (map, tiles, oldest_play)
-}
-
-/// Build the initial dock layout.
-///
-/// We intentionally avoid restoring the embedded RON snapshot here.
-/// The current egui/egui_dock combo can assert during tab-bar rendering
-/// when window-surface metadata from serialized layouts disagrees with
-/// live layer assignment. A deterministic hand-built single-surface tree
-/// keeps startup stable.
-/// eframe storage key under which the persisted dock layout is saved.
-const DOCK_LAYOUT_KEY: &str = "dock_layout";
-
-/// Default dock layout — used on a fresh install and as the fallback
-/// whenever no saved layout is present (or a saved one fails to parse).
-/// A hand-arranged, single-surface layout captured with the Ctrl+Shift+D
-/// dev helper and baked in from `res/default-layout.ron`. If the embedded
-/// RON ever fails to parse (e.g. an egui_dock schema bump), it falls back
-/// further to a programmatic split layout.
-fn default_dock_state() -> DockState<DockTab> {
-    const DEFAULT_LAYOUT_RON: &str = include_str!("../res/default-layout.ron");
-    ron::from_str::<DockState<DockTab>>(DEFAULT_LAYOUT_RON).unwrap_or_else(|e| {
-        eprintln!("[layout] embedded default layout failed to parse ({e}); using fallback");
-        fallback_dock_state()
-    })
-}
-
-/// Programmatic fraction-based fallback used only if the baked-in default
-/// layout fails to parse. Single-surface and resolution-independent.
-fn fallback_dock_state() -> DockState<DockTab> {
-    // Center column starts as the root leaf.
-    let mut state = DockState::new(vec![
-        DockTab::NowPlaying,
-        DockTab::Collage,
-        DockTab::Spectrum,
-        DockTab::Constellation,
-    ]);
-    let tree = state.main_surface_mut();
-
-    // Left column (~22%). `fraction` is the *old* (center) node's share and
-    // the new leaf is placed to the left, so 0.78 leaves the left ~22%.
-    let [center, _left] = tree.split_left(
-        NodeIndex::root(),
-        0.78,
-        vec![
-            DockTab::Tuner,
-            DockTab::StationInfo,
-            DockTab::Signal,
-            DockTab::EngineeringInfo,
-        ],
-    );
-
-    // Right column (~28% of the remaining center width): the maps.
-    let [center, _right] = tree.split_right(center, 0.72, vec![DockTab::Weather, DockTab::Traffic]);
-
-    // Log strip along the bottom of the center column (~22% of its height).
-    let [_center, _log] = tree.split_below(center, 0.78, vec![DockTab::Log]);
-
-    state
 }
 
 #[cfg(test)]

@@ -5,6 +5,10 @@
     all(target_os = "windows", not(debug_assertions)),
     windows_subsystem = "windows"
 )]
+// TODO: the classic dock UI was removed. Engine data it alone displayed
+// (station info, song log, extra commands) is kept for the planned
+// station cards and dial labels; prune what is still unused after that.
+#![allow(dead_code)]
 
 mod app;
 mod art_cache;
@@ -43,7 +47,7 @@ fn main() -> eframe::Result<()> {
 
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_app_id("nrsc5-studio")
+            .with_app_id("cathedral")
             // Default first-launch geometry. Logical (DPI-aware) pixels, so
             // it looks consistently sized regardless of monitor DPI. eframe
             // clamps this to the available work area on smaller monitors,
@@ -60,7 +64,7 @@ fn main() -> eframe::Result<()> {
         ..Default::default()
     };
     eframe::run_native(
-        concat!("NRSC5 Studio ", env!("CARGO_PKG_VERSION")),
+        concat!("Cathedral ", env!("CARGO_PKG_VERSION")),
         options,
         Box::new(|cc| Ok(Box::new(app::Nrsc5App::new(cc)))),
     )

@@ -322,7 +322,7 @@ fn run_recorder_loop(
     // Deterministic Ogg stream serial so multi-stream concatenation
     // works predictably for tooling that cares. A fixed value is
     // fine because we write exactly one Ogg stream per file.
-    let serial: u32 = 0x4E52_5343; // "NRSC" \u2014 nrsc5-studio sentinel.
+    let serial: u32 = 0x4E52_5343; // "NRSC" \u2014 cathedral sentinel.
 
     // ---- Opus encoder (lives across rotations) ----------------------
     let mut encoder = opus::Encoder::new(
@@ -522,7 +522,7 @@ fn push_samples(
 ) {
     // Deinterleave + convert to f32 in [-1.0, 1.0] (rubato's input
     // format). Two channels, interleaved \u2192 two planes.
-    for chunk in samples.chunks_exact(2) {
+    for chunk in samples.as_chunks::<2>().0 {
         plane_l.push(chunk[0] as f32 / 32_768.0);
         plane_r.push(chunk[1] as f32 / 32_768.0);
     }
@@ -609,7 +609,7 @@ fn build_opus_head() -> Vec<u8> {
 ///   * user_comment_count (u32 LE)
 ///   * \u00d7 user_comment_count: len (u32 LE) + bytes (UTF-8)
 fn build_opus_tags(tags: &RecordingTags) -> Vec<u8> {
-    let vendor = format!("nrsc5-studio {}", env!("CARGO_PKG_VERSION"));
+    let vendor = format!("cathedral {}", env!("CARGO_PKG_VERSION"));
     let vendor_bytes = vendor.as_bytes();
 
     // Build the user-comment list. Each comment is a "FIELD=value"
@@ -665,7 +665,7 @@ mod tests {
     /// end-to-end coverage of the encoder/muxer wiring.
     #[test]
     fn writes_valid_ogg_opus_file() {
-        let tmp = std::env::temp_dir().join("nrsc5-studio-rec-test.opus");
+        let tmp = std::env::temp_dir().join("cathedral-rec-test.opus");
         let _ = std::fs::remove_file(&tmp);
 
         let tags = RecordingTags {

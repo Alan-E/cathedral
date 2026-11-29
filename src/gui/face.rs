@@ -1,0 +1,1813 @@
+//! The Cathedral radio face: a jukebox-style cabinet that is the whole UI.
+//!
+//! Everything is painted in a fixed 680 x 1000 design space and scaled to
+//! fit the window, so the cabinet keeps its proportions at any size. The
+//! view only reads `AppState` and emits `UiCommand`s, the same one-way flow
+//! the rest of the app expects.
+
+use std::time::{Duration, Instant};
+
+use egui::epaint::{Mesh, Vertex};
+use egui::{
+    pos2, vec2, Align2, Color32, ColorImage, CornerRadius, FontFamily, FontId, Pos2, Rect, Sense,
+    Shape, Stroke, StrokeKind, TextureOptions, Ui, Vec2,
+};
+
+use crate::config::{AnalogFallbackMode, Preset};
+use crate::dsp::{FFT_SIZE, WATERFALL_ROWS};
+use crate::gui::commands::UiCommand;
+use crate::gui::images::{fit_map_size, sync_image_texture, turbo_colormap};
+use crate::gui::state::{AppState, NowPlayingImageMode};
+
+const DESIGN_W: f32 = 680.0;
+const DESIGN_H: f32 = 1000.0;
+/// Dial hub, in design units.
+const HUB: (f32, f32) = (340.0, 330.0);
+const BAND_LO: f32 = 87.9;
+const BAND_HI: f32 = 107.9;
+/// Quiet time after the last Tune click / wheel notch before retuning.
+const TUNE_DEBOUNCE: Duration = Duration::from_millis(350);
+/// How long to wait for HD sync before calling a station analog-only.
+const HD_WAIT: Duration = Duration::from_secs(8);
+/// Seek: channels to look ahead in the live spectrum per hop.
+const SEEK_LOOKAHEAD: u32 = 3;
+/// Seek: carrier must stand this far above the noise floor.
+const SEEK_THRESHOLD_DB: f32 = 20.0;
+
+const SERIF: &str = "cathedral_serif";
+const SERIF_ITALIC: &str = "cathedral_serif_italic";
+/// Jukebox script for the nameplate (Brush Script MT, falling back to
+/// Georgia italic).
+const SCRIPT: &str = "cathedral_script";
+/// Name on the nameplate.
+const NAMEPLATE: &str = "Cathedral";
+
+// Palette (matches the approved mockup).
+const BLACK: Color32 = Color32::from_rgb(11, 11, 11);
+const WALL: Color32 = Color32::from_rgb(24, 24, 26);
+const CHROME_DARK: Color32 = Color32::from_rgb(0x88, 0x87, 0x80);
+const CHROME: Color32 = Color32::from_rgb(0xD3, 0xD1, 0xC7);
+const CHROME_HI: Color32 = Color32::from_rgb(0xF1, 0xEF, 0xE8);
+const GREY_900: Color32 = Color32::from_rgb(0x2C, 0x2C, 0x2A);
+const GREY_800: Color32 = Color32::from_rgb(0x44, 0x44, 0x41);
+const GREY_600: Color32 = Color32::from_rgb(0x5F, 0x5E, 0x5A);
+const GREY_400: Color32 = Color32::from_rgb(0xB4, 0xB2, 0xA9);
+const IVORY: Color32 = Color32::from_rgb(0xFA, 0xEE, 0xDA);
+const AMBER: Color32 = Color32::from_rgb(0xEF, 0x9F, 0x27);
+const AMBER_LIGHT: Color32 = Color32::from_rgb(0xFA, 0xC7, 0x75);
+const AMBER_DARK: Color32 = Color32::from_rgb(0x85, 0x4F, 0x0B);
+const RED: Color32 = Color32::from_rgb(0xE2, 0x4B, 0x4A);
+const NEEDLE: Color32 = Color32::from_rgb(0xD8, 0x5A, 0x30);
+const NEEDLE_EDGE: Color32 = Color32::from_rgb(0x99, 0x3C, 0x1D);
+const GREEN: Color32 = Color32::from_rgb(0x97, 0xC4, 0x59);
+const SCRIPT_RED: Color32 = Color32::from_rgb(0xE2, 0x3A, 0x2C);
+const GOLD: Color32 = Color32::from_rgb(0xF3, 0xC2, 0x4F);
+const GOLD_DARK: Color32 = Color32::from_rgb(0xD9, 0xA4, 0x41);
+
+/// Register the Georgia faces used for the dial print and nameplate.
+/// Falls back to the normal proportional chain when the files are not
+/// present (non-Windows, stripped installs), so the named families always
+/// exist and painting never panics.
+pub fn register_fonts(fonts: &mut egui::FontDefinitions) {
+    let fallback = fonts
+        .families
+        .get(&FontFamily::Proportional)
+        .cloned()
+        .unwrap_or_default();
+    for (family, file) in [(SERIF, "georgia.ttf"), (SERIF_ITALIC, "georgiai.ttf")] {
+        let mut chain = Vec::new();
+        let path = std::path::Path::new("C:\\Windows\\Fonts").join(file);
+        if let Ok(bytes) = std::fs::read(&path) {
+            fonts.font_data.insert(
+                family.to_owned(),
+                std::sync::Arc::new(egui::FontData::from_owned(bytes)),
+            );
+            chain.push(family.to_owned());
+        }
+        chain.extend(fallback.iter().cloned());
+        fonts
+            .families
+            .insert(FontFamily::Name(family.into()), chain);
+    }
+    let mut chain = Vec::new();
+    if let Ok(bytes) = std::fs::read(r"C:\Windows\Fonts\BRUSHSCI.TTF") {
+        fonts.font_data.insert(
+            SCRIPT.to_owned(),
+            std::sync::Arc::new(egui::FontData::from_owned(bytes)),
+        );
+        chain.push(SCRIPT.to_owned());
+    }
+    if fonts.font_data.contains_key(SERIF_ITALIC) {
+        chain.push(SERIF_ITALIC.to_owned());
+    }
+    chain.extend(fallback.iter().cloned());
+    fonts
+        .families
+        .insert(FontFamily::Name(SCRIPT.into()), chain);
+}
+
+#[derive(Debug, Clone, Copy)]
+enum PendingTune {
+    Freq(f32),
+    Preset(usize),
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Seek {
+    dir: f32,
+    hops: u32,
+    /// Spectrum generation at which the current position became valid.
+    armed_gen: Option<u64>,
+}
+
+/// View-local state that lives on `App` between frames.
+#[derive(Default)]
+pub struct FaceState {
+    drag_freq: Option<f32>,
+    pending: Option<(PendingTune, Instant)>,
+    seek: Option<Seek>,
+    menu_open: bool,
+    map_tab: u8,
+    scroll_accum: f32,
+    knob_dragging: bool,
+    /// When the radio last settled on a frequency (retune finished).
+    settled_at: Option<Instant>,
+    was_busy: bool,
+    /// Preset key whose lamp is lit (matches the tuned station) and
+    /// when it lit, for the warm-up animation.
+    lit_preset: Option<(usize, Instant)>,
+}
+
+impl FaceState {
+    fn queue(&mut self, t: PendingTune) {
+        self.pending = Some((t, Instant::now()));
+        self.seek = None;
+    }
+}
+
+/// Coordinate mapper from design units to screen points.
+#[derive(Clone, Copy)]
+struct Xf {
+    origin: Pos2,
+    s: f32,
+}
+
+impl Xf {
+    fn p(&self, x: f32, y: f32) -> Pos2 {
+        self.origin + vec2(x, y) * self.s
+    }
+    fn r(&self, x: f32, y: f32, w: f32, h: f32) -> Rect {
+        Rect::from_min_size(self.p(x, y), vec2(w, h) * self.s)
+    }
+    fn len(&self, v: f32) -> f32 {
+        v * self.s
+    }
+    fn cr(&self, v: f32) -> CornerRadius {
+        CornerRadius::same((v * self.s).round().clamp(0.0, 255.0) as u8)
+    }
+    fn stroke(&self, w: f32, c: Color32) -> Stroke {
+        Stroke::new((w * self.s).max(0.5), c)
+    }
+    fn font(&self, size: f32) -> FontId {
+        FontId::proportional((size * self.s).max(6.0))
+    }
+    fn mono(&self, size: f32) -> FontId {
+        FontId::monospace((size * self.s).max(6.0))
+    }
+    fn named(&self, name: &str, size: f32) -> FontId {
+        FontId::new((size * self.s).max(6.0), FontFamily::Name(name.into()))
+    }
+    /// Design-space point from a screen point.
+    fn inv(&self, p: Pos2) -> (f32, f32) {
+        let d = (p - self.origin) / self.s;
+        (d.x, d.y)
+    }
+}
+
+fn freq_angle(mhz: f32) -> f32 {
+    std::f32::consts::PI * (1.0 - (mhz - 88.0) / 20.0)
+}
+
+fn on_arc(r: f32, a: f32) -> (f32, f32) {
+    (HUB.0 + r * a.cos(), HUB.1 - r * a.sin())
+}
+
+fn snap(mhz: f32) -> f32 {
+    let n = ((mhz - BAND_LO) / 0.2).round();
+    let f = BAND_LO + n * 0.2;
+    (f.clamp(BAND_LO, BAND_HI) * 10.0).round() / 10.0
+}
+
+fn step(mhz: f32, delta: f32) -> f32 {
+    let mut f = snap(mhz + delta);
+    if mhz + delta > BAND_HI + 0.05 {
+        f = BAND_LO;
+    } else if mhz + delta < BAND_LO - 0.05 {
+        f = BAND_HI;
+    }
+    f
+}
+
+/// Polyline approximating an arc (angles in radians, design units).
+fn arc_pts(xf: &Xf, r: f32, a0: f32, a1: f32, n: usize) -> Vec<Pos2> {
+    (0..=n)
+        .map(|i| {
+            let a = a0 + (a1 - a0) * i as f32 / n as f32;
+            let (x, y) = on_arc(r, a);
+            xf.p(x, y)
+        })
+        .collect()
+}
+
+/// Arch-topped slab: a semicircle of radius `r` around the hub on top of a
+/// rectangle reaching down to `bottom`. Convex, so it fills with one call.
+fn arch(xf: &Xf, r: f32, bottom: f32) -> Vec<Pos2> {
+    let mut pts = arc_pts(xf, r, std::f32::consts::PI, 0.0, 96);
+    pts.push(xf.p(HUB.0 + r, bottom));
+    pts.push(xf.p(HUB.0 - r, bottom));
+    pts
+}
+
+/// Clip segment a-b to a convex polygon (Cyrus-Beck). Polygon winding
+/// does not matter; the centroid decides which side is inside.
+fn clip_to_convex(poly: &[Pos2], a: Pos2, b: Pos2) -> Option<(Pos2, Pos2)> {
+    let n = poly.len();
+    let c = poly.iter().fold(Vec2::ZERO, |acc, p| acc + p.to_vec2()) / n as f32;
+    let d = b - a;
+    let (mut t0, mut t1) = (0.0_f32, 1.0_f32);
+    for i in 0..n {
+        let p0 = poly[i];
+        let p1 = poly[(i + 1) % n];
+        let e = p1 - p0;
+        let mut nrm = vec2(-e.y, e.x);
+        if nrm.dot(c.to_pos2() - p0) < 0.0 {
+            nrm = -nrm;
+        }
+        let num = nrm.dot(a - p0);
+        let den = nrm.dot(d);
+        if den.abs() < 1e-6 {
+            if num < 0.0 {
+                return None;
+            }
+            continue;
+        }
+        let t = -num / den;
+        if den > 0.0 {
+            t0 = t0.max(t);
+        } else {
+            t1 = t1.min(t);
+        }
+        if t0 > t1 {
+            return None;
+        }
+    }
+    Some((a + d * t0, a + d * t1))
+}
+
+/// Strongest bin within ±40 kHz of `offset_hz`, plus the spectrum's median
+/// (used as the noise floor). `None` when the offset is outside the span.
+fn carrier_db(state: &AppState, offset_hz: f64) -> Option<(f32, f32)> {
+    let snap = &state.spectrum_snapshot;
+    let fs = snap.sample_rate_sps as f64;
+    let spec = &snap.spectrum_db;
+    if fs < 1.0 || spec.len() != FFT_SIZE {
+        return None;
+    }
+    let to_bin = |hz: f64| ((hz + fs / 2.0) / fs * FFT_SIZE as f64).round() as i64;
+    let lo = to_bin(offset_hz - 40_000.0);
+    let hi = to_bin(offset_hz + 40_000.0);
+    // Stay away from the anti-alias roll-off at the span edges.
+    let margin = (FFT_SIZE / 20) as i64;
+    if lo < margin || hi >= FFT_SIZE as i64 - margin {
+        return None;
+    }
+    let peak = spec[lo as usize..=hi as usize]
+        .iter()
+        .cloned()
+        .fold(f32::NEG_INFINITY, f32::max);
+    let mut sorted = spec.clone();
+    sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    Some((peak, sorted[sorted.len() / 2]))
+}
+
+fn call_sign(state: &AppState) -> String {
+    state
+        .station_info
+        .call_sign
+        .clone()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| state.call_sign.clone())
+}
+
+/// Render the whole Cathedral face into `ui`.
+pub fn show(
+    ui: &mut Ui,
+    state: &mut AppState,
+    presets: &[Preset],
+    rs: &mut FaceState,
+    retune_busy: bool,
+    commands: &mut Vec<UiCommand>,
+) {
+    if let Some(tap) = state.spectrum_tap.clone() {
+        tap.snapshot_into(&mut state.spectrum_snapshot);
+    }
+
+    // Track the moment a retune finishes so "listening for HD" has a clock.
+    if rs.was_busy && !retune_busy {
+        rs.settled_at = Some(Instant::now());
+    }
+    if rs.settled_at.is_none() && state.is_streaming {
+        rs.settled_at = Some(Instant::now());
+    }
+    rs.was_busy = retune_busy;
+
+    // Flush a debounced tune once the user has paused and no retune runs.
+    if let Some((t, at)) = rs.pending {
+        let delay = match t {
+            PendingTune::Freq(_) => TUNE_DEBOUNCE,
+            PendingTune::Preset(_) => Duration::ZERO,
+        };
+        if !retune_busy && at.elapsed() >= delay {
+            commands.push(match t {
+                PendingTune::Freq(f) => UiCommand::TuneMhz(f),
+                PendingTune::Preset(slot) => UiCommand::RecallPreset(slot),
+            });
+            rs.pending = None;
+            rs.settled_at = None;
+        }
+    }
+
+    run_seek(state, rs, retune_busy, commands);
+
+    let full = ui.available_rect_before_wrap();
+    ui.allocate_rect(full, Sense::hover());
+    let s = (full.width() / DESIGN_W).min(full.height() / DESIGN_H);
+    let origin = full.center() - vec2(DESIGN_W, DESIGN_H) * s * 0.5;
+    let xf = Xf { origin, s };
+    let painter = ui.painter_at(full);
+    painter.rect_filled(full, CornerRadius::ZERO, WALL);
+
+    let shown_freq = rs
+        .drag_freq
+        .or(match rs.pending {
+            Some((PendingTune::Freq(f), _)) => Some(f),
+            Some((PendingTune::Preset(slot), _)) => {
+                presets.get(slot).map(|p| snap(p.frequency_mhz))
+            }
+            None => None,
+        })
+        .unwrap_or(state.frequency_mhz);
+
+    let available = state.available_programs();
+    let synced = available[0];
+    // Analog Only keeps the speakers on FM even while HD locks, so the
+    // face treats the station as analog (no HD lamps, spectrum stays up).
+    let analog_only = state.analog_fallback_mode == AnalogFallbackMode::AnalogOnly;
+    let hd = synced && !analog_only;
+    // What the speakers are actually playing: analog FM when it's forced,
+    // or when Automatic has fallen back because there's no HD lock.
+    let on_fm = analog_only
+        || (state.is_streaming
+            && !synced
+            && state.analog_fallback_mode == AnalogFallbackMode::Automatic);
+    let tuning_activity =
+        rs.drag_freq.is_some() || rs.pending.is_some() || rs.seek.is_some() || retune_busy;
+    let carrier = carrier_db(state, 0.0)
+        .map(|(p, floor)| p - floor > SEEK_THRESHOLD_DB)
+        .unwrap_or(false);
+
+    draw_cabinet(&painter, &xf);
+    draw_dial(ui, &painter, &xf, state, rs, shown_freq, hd, on_fm, carrier);
+    draw_nameplate(ui, &painter, &xf, rs, commands);
+
+    // Lower control panel (design y offset +65 relative to the mockup group).
+    painter.rect_filled(xf.r(95.0, 425.0, 490.0, 265.0), xf.cr(10.0), GREY_900);
+    painter.rect_stroke(
+        xf.r(95.0, 425.0, 490.0, 265.0),
+        xf.cr(10.0),
+        xf.stroke(4.0, CHROME),
+        StrokeKind::Middle,
+    );
+    draw_power(ui, &painter, &xf, state, retune_busy, commands);
+    draw_hd_lamps(
+        ui,
+        &painter,
+        &xf,
+        state,
+        available,
+        analog_only,
+        on_fm,
+        commands,
+    );
+    draw_signal(&painter, &xf, state, synced);
+    draw_presets(ui, &painter, &xf, state, presets, rs, retune_busy, commands);
+    draw_tune_buttons(ui, &painter, &xf, state, rs, shown_freq);
+    draw_knob(ui, &painter, &xf, state, rs, commands);
+
+    let locked_view = hd && !tuning_activity;
+    if locked_view {
+        draw_now_playing(ui, &painter, &xf, state);
+        draw_maps(ui, &painter, &xf, state, rs);
+    } else {
+        let status = status_line(state, rs, retune_busy, hd, carrier, shown_freq);
+        draw_spectrum(ui, &painter, &xf, state, &status);
+    }
+
+    draw_menu(ui, &xf, rs, commands);
+
+    if state.is_streaming || tuning_activity {
+        ui.ctx().request_repaint_after(Duration::from_millis(33));
+    }
+}
+
+fn status_line(
+    state: &AppState,
+    rs: &FaceState,
+    busy: bool,
+    synced: bool,
+    carrier: bool,
+    shown: f32,
+) -> String {
+    if let Some(seek) = rs.seek {
+        return format!(
+            "Seeking {}  {:.1}",
+            if seek.dir > 0.0 { "up" } else { "down" },
+            state.frequency_mhz
+        );
+    }
+    if rs.drag_freq.is_some() || rs.pending.is_some() {
+        return format!("Tuning {shown:.1}");
+    }
+    if busy {
+        return format!("Retuning to {:.1}", state.frequency_mhz);
+    }
+    if !state.is_streaming {
+        return "Radio off. Press the power button.".to_string();
+    }
+    if state.analog_fallback_mode == AnalogFallbackMode::AnalogOnly {
+        return if carrier {
+            "Analog FM (HD off)".to_string()
+        } else {
+            "Analog FM (HD off) \u{00B7} no station here".to_string()
+        };
+    }
+    if synced {
+        return "HD locked".to_string();
+    }
+    let waited = rs.settled_at.map(|t| t.elapsed()).unwrap_or_default();
+    match (carrier, waited < HD_WAIT) {
+        (true, true) => "Listening for HD".to_string(),
+        (true, false) => "Analog only".to_string(),
+        (false, true) => "Listening".to_string(),
+        (false, false) => "No station here".to_string(),
+    }
+}
+
+/// Seek: after each hop, look ahead in the live spectrum for the next
+/// channel with a carrier well above the floor; if none, hop further.
+fn run_seek(state: &AppState, rs: &mut FaceState, busy: bool, commands: &mut Vec<UiCommand>) {
+    let Some(mut seek) = rs.seek else { return };
+    if busy || !state.is_streaming || rs.pending.is_some() {
+        return;
+    }
+    let snap = &state.spectrum_snapshot;
+    let center_mhz = (snap.center_freq_hz / 1_000_000.0) as f32;
+    if (center_mhz - state.frequency_mhz).abs() > 0.02 {
+        return; // spectrum not yet from the new position
+    }
+    let generation = snap.generation;
+    let Some(armed) = seek.armed_gen else {
+        seek.armed_gen = Some(generation);
+        rs.seek = Some(seek);
+        return;
+    };
+    if generation < armed + 10 {
+        return; // let a few fresh FFT rows arrive
+    }
+    for k in 1..=SEEK_LOOKAHEAD {
+        let off_mhz = seek.dir * 0.2 * k as f32;
+        let target = state.frequency_mhz + off_mhz;
+        if !(BAND_LO - 0.05..=BAND_HI + 0.05).contains(&target) {
+            break;
+        }
+        let offset_hz = (target as f64 * 1e6) - snap.center_freq_hz;
+        if let Some((peak, floor)) = carrier_db(state, offset_hz) {
+            if peak - floor > SEEK_THRESHOLD_DB {
+                commands.push(UiCommand::TuneMhz(snap_f(target)));
+                rs.seek = None;
+                rs.settled_at = None;
+                return;
+            }
+        }
+    }
+    seek.hops += 1;
+    if seek.hops > 40 {
+        rs.seek = None;
+        return;
+    }
+    let next = step(state.frequency_mhz, seek.dir * 0.2 * SEEK_LOOKAHEAD as f32);
+    seek.armed_gen = None;
+    rs.seek = Some(seek);
+    commands.push(UiCommand::TuneMhz(next));
+}
+
+fn snap_f(f: f32) -> f32 {
+    snap(f)
+}
+
+fn draw_cabinet(painter: &egui::Painter, xf: &Xf) {
+    painter.add(Shape::convex_polygon(
+        arch(xf, 290.0, 990.0),
+        BLACK,
+        xf.stroke(1.5, GREY_600),
+    ));
+    let inner = arch(xf, 265.0, 975.0);
+    painter.add(Shape::convex_polygon(inner.clone(), GREY_800, Stroke::NONE));
+
+    // Speaker-cloth weave: two diagonal passes plus a faint horizontal
+    // thread, each line clipped to the arch.
+    let bounds = Rect::from_points(&inner);
+    let spacing = xf.len(5.0).max(2.5);
+    let weave = Stroke::new(xf.len(1.0).max(0.6), GREY_900);
+    let thread = Stroke::new(
+        xf.len(0.4).max(0.4),
+        Color32::from_rgba_unmultiplied(0x5F, 0x5E, 0x5A, 140),
+    );
+    let span = bounds.width() + bounds.height();
+    let mut k = 0.0;
+    while k <= span {
+        for (a, b) in [
+            (
+                pos2(bounds.left() + k, bounds.top()),
+                pos2(bounds.left() + k - span, bounds.top() + span),
+            ),
+            (
+                pos2(bounds.right() - k, bounds.top()),
+                pos2(bounds.right() - k + span, bounds.top() + span),
+            ),
+        ] {
+            if let Some((p, q)) = clip_to_convex(&inner, a, b) {
+                painter.line_segment([p, q], weave);
+            }
+        }
+        k += spacing;
+    }
+    let mut y = bounds.top() + spacing * 0.5;
+    while y < bounds.bottom() {
+        if let Some((p, q)) = clip_to_convex(
+            &inner,
+            pos2(bounds.left() - 1.0, y),
+            pos2(bounds.right() + 1.0, y),
+        ) {
+            painter.line_segment([p, q], thread);
+        }
+        y += spacing;
+    }
+    let mut outline = inner;
+    outline.push(outline[0]);
+    painter.add(Shape::line(outline, xf.stroke(2.0, CHROME_DARK)));
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_dial(
+    ui: &mut Ui,
+    painter: &egui::Painter,
+    xf: &Xf,
+    state: &AppState,
+    rs: &mut FaceState,
+    freq: f32,
+    synced: bool,
+    on_fm: bool,
+    carrier: bool,
+) {
+    let pi = std::f32::consts::PI;
+    // Bezel rings and ivory face.
+    for (r, bottom, color) in [
+        (252.0, 352.0, CHROME_DARK),
+        (246.0, 348.0, CHROME),
+        (238.0, 344.0, IVORY),
+    ] {
+        painter.add(Shape::convex_polygon(
+            arch(xf, r, bottom),
+            color,
+            Stroke::NONE,
+        ));
+    }
+    // Warm backlight band and inner shadow.
+    painter.add(Shape::line(
+        arc_pts(xf, 216.0, pi, 0.0, 96),
+        xf.stroke(40.0, Color32::from_rgba_unmultiplied(0xFA, 0xC7, 0x75, 90)),
+    ));
+    painter.add(Shape::line(
+        arc_pts(xf, 234.0, pi, 0.0, 96),
+        xf.stroke(6.0, Color32::from_rgba_unmultiplied(0x85, 0x4F, 0x0B, 64)),
+    ));
+    // Printed scale.
+    painter.add(Shape::line(
+        arc_pts(xf, 212.0, pi, 0.0, 96),
+        xf.stroke(1.5, GREY_900),
+    ));
+    for i in 0..=100 {
+        let f = 88.0 + i as f32 * 0.2;
+        let major = i % 5 == 0;
+        let len = if major {
+            if (f.round() as i32) % 2 == 0 {
+                16.0
+            } else {
+                11.0
+            }
+        } else {
+            6.0
+        };
+        let a = freq_angle(f);
+        let (x1, y1) = on_arc(212.0, a);
+        let (x2, y2) = on_arc(212.0 - len, a);
+        painter.line_segment(
+            [xf.p(x1, y1), xf.p(x2, y2)],
+            xf.stroke(if major { 1.6 } else { 0.8 }, GREY_900),
+        );
+    }
+    for m in (88..=108).step_by(2) {
+        let (x, y) = on_arc(180.0, freq_angle(m as f32));
+        painter.text(
+            xf.p(x, y),
+            Align2::CENTER_CENTER,
+            m.to_string(),
+            xf.named(SERIF, 15.0),
+            GREY_900,
+        );
+    }
+    painter.add(Shape::line(
+        arc_pts(xf, 160.0, pi, 0.0, 64),
+        xf.stroke(0.8, GREY_600),
+    ));
+    painter.text(
+        xf.p(340.0, 202.0),
+        Align2::CENTER_CENTER,
+        "F M",
+        xf.named(SERIF, 18.0),
+        GREY_900,
+    );
+    painter.text(
+        xf.p(340.0, 222.0),
+        Align2::CENTER_CENTER,
+        "MHz",
+        xf.named(SERIF, 11.0),
+        GREY_600,
+    );
+
+    // Readout window.
+    let win = xf.r(282.0, 244.0, 116.0, 54.0);
+    painter.rect_filled(win, xf.cr(6.0), GREY_900);
+    painter.rect_stroke(
+        win,
+        xf.cr(6.0),
+        xf.stroke(2.0, CHROME_DARK),
+        StrokeKind::Middle,
+    );
+    painter.text(
+        xf.p(340.0, 265.0),
+        Align2::CENTER_CENTER,
+        format!("{freq:.1}"),
+        xf.mono(22.0),
+        AMBER_LIGHT,
+    );
+    let cs = call_sign(state);
+    let sub = if synced {
+        format!("HD{}", state.active_idx() + 1)
+    } else if rs.drag_freq.is_some() || rs.pending.is_some() || rs.seek.is_some() {
+        "tuning".to_string()
+    } else if !state.is_streaming {
+        "off".to_string()
+    } else if carrier {
+        "analog".to_string()
+    } else {
+        String::new()
+    };
+    let line = match (cs.is_empty(), sub.is_empty()) {
+        (false, false) => format!("{cs} \u{00B7} {sub}"),
+        (false, true) => cs,
+        (true, _) => sub,
+    };
+    painter.text(
+        xf.p(340.0, 287.0),
+        Align2::CENTER_CENTER,
+        line,
+        xf.font(11.0),
+        CHROME,
+    );
+
+    // Pilot lamps.
+    let lamp = |x: f32, lit: bool, color: Color32, label: &str| {
+        painter.circle(
+            xf.p(x, 292.0),
+            xf.len(6.0),
+            if lit { color } else { GREY_400 },
+            xf.stroke(1.0, GREY_600),
+        );
+        painter.text(
+            xf.p(x, 310.0),
+            Align2::CENTER_CENTER,
+            label,
+            xf.named(SERIF, 11.0),
+            GREY_800,
+        );
+    };
+    // HD pilot lamp; reads FM whenever analog is what's playing.
+    if on_fm {
+        lamp(228.0, true, AMBER_LIGHT, "FM");
+    } else {
+        lamp(228.0, synced, AMBER, "HD");
+    }
+    lamp(
+        452.0,
+        state.is_streaming && (synced || carrier),
+        RED,
+        "Stereo",
+    );
+
+    // Needle with drop shadow, then the hub.
+    let a = freq_angle(freq);
+    let (c, s) = (a.cos(), a.sin());
+    let pt = |r: f32, w: f32, d: f32| {
+        let x = HUB.0 + r * c - w * s + d;
+        let y = HUB.1 - r * s - w * c + d;
+        xf.p(x, y)
+    };
+    for (d, fill, edge) in [
+        (
+            3.0,
+            Color32::from_rgba_unmultiplied(0x2C, 0x2C, 0x2A, 56),
+            Stroke::NONE,
+        ),
+        (0.0, NEEDLE, xf.stroke(0.8, NEEDLE_EDGE)),
+    ] {
+        let tip = vec![pt(222.0, 0.0, d), pt(0.0, 3.0, d), pt(0.0, -3.0, d)];
+        let tail = vec![
+            pt(0.0, 3.0, d),
+            pt(-24.0, 4.5, d),
+            pt(-24.0, -4.5, d),
+            pt(0.0, -3.0, d),
+        ];
+        painter.add(Shape::convex_polygon(tip, fill, edge));
+        painter.add(Shape::convex_polygon(tail, fill, edge));
+    }
+    painter.circle_filled(xf.p(HUB.0, HUB.1), xf.len(16.0), CHROME_DARK);
+    for i in 0..24 {
+        let t = i as f32 * pi / 12.0;
+        painter.line_segment(
+            [
+                xf.p(HUB.0 + 12.0 * t.cos(), HUB.1 + 12.0 * t.sin()),
+                xf.p(HUB.0 + 16.0 * t.cos(), HUB.1 + 16.0 * t.sin()),
+            ],
+            xf.stroke(1.0, GREY_600),
+        );
+    }
+    painter.circle(
+        xf.p(HUB.0, HUB.1),
+        xf.len(10.0),
+        CHROME,
+        xf.stroke(1.0, GREY_600),
+    );
+    painter.line_segment(
+        [xf.p(334.0, 327.0), xf.p(346.0, 333.0)],
+        xf.stroke(1.5, GREY_600),
+    );
+
+    // Interaction: click or drag anywhere on the face; wheel steps 0.2 MHz.
+    let face = Rect::from_min_max(xf.p(102.0, 92.0), xf.p(578.0, 344.0));
+    let resp = ui
+        .interact(
+            face,
+            ui.id().with("cathedral_dial"),
+            Sense::click_and_drag(),
+        )
+        .on_hover_cursor(egui::CursorIcon::Crosshair);
+    let pointer_freq = |p: Pos2| {
+        let (x, y) = xf.inv(p);
+        let mut ang = (HUB.1 - y).atan2(x - HUB.0);
+        if ang < 0.0 {
+            ang = if x < HUB.0 { pi } else { 0.0 };
+        }
+        snap(88.0 + 20.0 * (1.0 - ang / pi))
+    };
+    if resp.dragged() || resp.drag_started() {
+        if let Some(p) = resp.interact_pointer_pos() {
+            rs.drag_freq = Some(pointer_freq(p));
+            rs.seek = None;
+        }
+    }
+    if resp.drag_stopped() || resp.clicked() {
+        let target = resp
+            .interact_pointer_pos()
+            .map(pointer_freq)
+            .or(rs.drag_freq);
+        rs.drag_freq = None;
+        if let Some(f) = target {
+            rs.pending = Some((PendingTune::Freq(f), Instant::now() - TUNE_DEBOUNCE));
+            rs.seek = None;
+        }
+    }
+    if resp.hovered() {
+        let dy = ui.input(|i| i.smooth_scroll_delta.y);
+        rs.scroll_accum += dy;
+        let notch = 40.0;
+        while rs.scroll_accum.abs() >= notch {
+            let dir = rs.scroll_accum.signum();
+            rs.scroll_accum -= dir * notch;
+            let base = match rs.pending {
+                Some((PendingTune::Freq(f), _)) => f,
+                _ => state.frequency_mhz,
+            };
+            rs.queue(PendingTune::Freq(step(base, 0.2 * dir)));
+        }
+    }
+}
+
+/// Jukebox-style nameplate: black oval (cabinet color) in a chrome ring with a gold
+/// pinstripe, red script outlined in gold, and a tapered gold swash.
+/// Clicking it opens the menu.
+fn draw_nameplate(
+    ui: &mut Ui,
+    painter: &egui::Painter,
+    xf: &Xf,
+    rs: &mut FaceState,
+    _commands: &mut [UiCommand],
+) {
+    let (cx, cy) = (340.0, 387.0);
+    let plate = xf.r(cx - 150.0, cy - 32.0, 300.0, 64.0);
+    let resp = ui
+        .interact(plate, ui.id().with("cathedral_plate"), Sense::click())
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text("Menu");
+    if resp.clicked() {
+        rs.menu_open = !rs.menu_open;
+    }
+    let ring = if rs.menu_open || resp.hovered() {
+        CHROME_HI
+    } else {
+        Color32::from_rgb(0xE8, 0xE6, 0xE0)
+    };
+    let oval = |rx: f32, ry: f32, fill: Color32| {
+        painter.add(egui::Shape::ellipse_filled(
+            xf.p(cx, cy),
+            vec2(xf.len(rx), xf.len(ry)),
+            fill,
+        ));
+    };
+    oval(150.0, 32.0, CHROME_DARK);
+    oval(146.0, 29.0, ring);
+    oval(141.0, 25.5, BLACK);
+    painter.add(egui::Shape::ellipse_stroke(
+        xf.p(cx, cy),
+        vec2(xf.len(136.0), xf.len(22.0)),
+        xf.stroke(1.2, GOLD_DARK),
+    ));
+
+    // Swash: a quadratic sweep under the name, thick in the middle and
+    // tapering to points at both ends.
+    let (p0, p1, p2) = ((236.0, 402.0), (330.0, 414.0), (450.0, 392.0));
+    let n = 40;
+    let pts: Vec<(Pos2, f32)> = (0..=n)
+        .map(|k| {
+            let t = k as f32 / n as f32;
+            let u = 1.0 - t;
+            let x = u * u * p0.0 + 2.0 * u * t * p1.0 + t * t * p2.0;
+            let y = u * u * p0.1 + 2.0 * u * t * p1.1 + t * t * p2.1;
+            let w = 2.6 * (std::f32::consts::PI * t).sin().powf(0.7);
+            (xf.p(x, y), xf.len(w))
+        })
+        .collect();
+    for pair in pts.windows(2) {
+        let (a, wa) = pair[0];
+        let (b, wb) = pair[1];
+        let w = (wa + wb).max(0.3);
+        painter.line_segment([a, b], Stroke::new(w, GOLD));
+        painter.circle_filled(b, wb, GOLD);
+    }
+
+    // Script name: shrink to fit the oval, gold outline, red fill.
+    let mut size = xf.len(43.0).max(8.0);
+    let max_w = xf.len(200.0);
+    let mut galley = painter.layout_no_wrap(
+        NAMEPLATE.to_owned(),
+        FontId::new(size, FontFamily::Name(SCRIPT.into())),
+        SCRIPT_RED,
+    );
+    if galley.size().x > max_w {
+        size *= max_w / galley.size().x;
+        galley = painter.layout_no_wrap(
+            NAMEPLATE.to_owned(),
+            FontId::new(size, FontFamily::Name(SCRIPT.into())),
+            SCRIPT_RED,
+        );
+    }
+    let pos = xf.p(cx - 2.0, cy - 3.0) - galley.size() / 2.0;
+    let o = xf.len(1.4).max(0.8);
+    for (dx, dy) in [
+        (-1.0, 0.0),
+        (1.0, 0.0),
+        (0.0, -1.0),
+        (0.0, 1.0),
+        (-0.7, -0.7),
+        (0.7, -0.7),
+        (-0.7, 0.7),
+        (0.7, 0.7),
+    ] {
+        painter.galley_with_override_text_color(pos + vec2(dx * o, dy * o), galley.clone(), GOLD);
+    }
+    painter.galley(pos, galley, SCRIPT_RED);
+}
+
+fn draw_menu(ui: &mut Ui, xf: &Xf, rs: &mut FaceState, commands: &mut Vec<UiCommand>) {
+    if !rs.menu_open {
+        return;
+    }
+    let ctx = ui.ctx().clone();
+    let pos = xf.p(220.0, 420.0);
+    let area = egui::Area::new(egui::Id::new("cathedral_menu"))
+        .order(egui::Order::Foreground)
+        .fixed_pos(pos)
+        .show(&ctx, |ui| {
+            egui::Frame::popup(ui.style()).show(ui, |ui| {
+                ui.set_min_width(xf.len(240.0).max(200.0));
+                let mut item = |ui: &mut Ui, label: &str, cmd: Option<UiCommand>| {
+                    let b = ui.add(
+                        egui::Button::new(egui::RichText::new(label).size(15.0))
+                            .frame(false)
+                            .min_size(vec2(ui.available_width(), 28.0)),
+                    );
+                    if b.clicked() {
+                        if let Some(c) = cmd {
+                            commands.push(c);
+                        }
+                        rs.menu_open = false;
+                    }
+                };
+                item(
+                    ui,
+                    "\u{2699}  Settings\u{2026}",
+                    Some(UiCommand::ShowSdrSettings),
+                );
+                ui.separator();
+                item(
+                    ui,
+                    "\u{2139}  About Cathedral\u{2026}",
+                    Some(UiCommand::ShowAbout),
+                );
+            });
+        });
+    // Close when clicking anywhere outside the menu (the plate toggles itself).
+    let plate = xf.r(196.0, 358.0, 288.0, 58.0);
+    let clicked_outside = ctx.input(|i| {
+        i.pointer.any_pressed()
+            && i.pointer
+                .interact_pos()
+                .map(|p| !area.response.rect.contains(p) && !plate.contains(p))
+                .unwrap_or(false)
+    });
+    if clicked_outside || ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+        rs.menu_open = false;
+    }
+}
+
+fn draw_power(
+    ui: &mut Ui,
+    painter: &egui::Painter,
+    xf: &Xf,
+    state: &AppState,
+    busy: bool,
+    commands: &mut Vec<UiCommand>,
+) {
+    let on = state.is_streaming || busy;
+    let c = xf.p(128.0, 453.0);
+    let rect = Rect::from_center_size(c, Vec2::splat(xf.len(30.0)));
+    let resp = ui
+        .interact(rect, ui.id().with("cathedral_power"), Sense::click())
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text(if on {
+            "Turn the radio off"
+        } else {
+            "Turn the radio on"
+        });
+    painter.circle(c, xf.len(13.0), CHROME, xf.stroke(2.0, CHROME_DARK));
+    let ring = if on { GREEN } else { GREY_600 };
+    // Power glyph: a ring open at the top plus a vertical bar.
+    let top = -std::f32::consts::FRAC_PI_2;
+    let pts: Vec<Pos2> = (0..=28)
+        .map(|i| {
+            let a = top + 0.6 + (std::f32::consts::TAU - 1.2) * i as f32 / 28.0;
+            c + vec2(a.cos(), a.sin()) * xf.len(6.5)
+        })
+        .collect();
+    painter.add(Shape::line(pts, xf.stroke(2.0, ring)));
+    painter.line_segment(
+        [c - vec2(0.0, xf.len(8.5)), c - vec2(0.0, xf.len(2.0))],
+        xf.stroke(2.0, ring),
+    );
+    if resp.clicked() {
+        commands.push(if on {
+            UiCommand::Stop
+        } else {
+            UiCommand::Start
+        });
+    }
+}
+
+/// Source selector row: FM, HD1..HD4. Works like radio buttons.
+/// FM switches to analog-only; a lit HD lamp turns HD back on (if needed)
+/// and moves the speakers to that subchannel.
+#[allow(clippy::too_many_arguments)]
+fn draw_hd_lamps(
+    ui: &mut Ui,
+    painter: &egui::Painter,
+    xf: &Xf,
+    state: &AppState,
+    available: [bool; 8],
+    analog_only: bool,
+    on_fm: bool,
+    commands: &mut Vec<UiCommand>,
+) {
+    let active = state.active_idx();
+    let lamp = |slot: usize,
+                x: f32,
+                label: &str,
+                lit: bool,
+                current: bool,
+                clickable: bool,
+                hover: &str| {
+        let fill = if current {
+            AMBER
+        } else if lit {
+            AMBER_DARK
+        } else {
+            GREY_800
+        };
+        painter.circle(
+            xf.p(x, 453.0),
+            xf.len(11.0),
+            fill,
+            xf.stroke(2.0, CHROME_DARK),
+        );
+        let text = if current {
+            AMBER_LIGHT
+        } else if lit {
+            CHROME
+        } else {
+            GREY_600
+        };
+        painter.text(
+            xf.p(x + 16.0, 453.0),
+            Align2::LEFT_CENTER,
+            label,
+            xf.font(13.0),
+            text,
+        );
+        let rect = Rect::from_min_max(xf.p(x - 12.0, 440.0), xf.p(x + 52.0, 466.0));
+        let resp = ui.interact(rect, ui.id().with(("cathedral_src", slot)), Sense::click());
+        clickable && {
+            let resp = resp
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .on_hover_text(hover);
+            resp.clicked()
+        }
+    };
+
+    // In a fallback (no HD lock) FM is lit but still clickable, to stay on
+    // FM even if HD locks later.
+    let fm_hover = if analog_only {
+        ""
+    } else if on_fm {
+        "No HD signal, playing analog FM. Click to stay on FM."
+    } else {
+        "Listen to analog FM only (HD off)"
+    };
+    if lamp(99, 180.0, "FM", true, on_fm, !analog_only, fm_hover) {
+        commands.push(UiCommand::SetAnalogFallbackMode(
+            AnalogFallbackMode::AnalogOnly,
+        ));
+    }
+    for (i, &lit) in available.iter().enumerate().take(4) {
+        let x = 255.0 + 75.0 * i as f32;
+        let current = lit && !analog_only && i == active;
+        let label = format!("HD{}", i + 1);
+        if lamp(
+            i,
+            x,
+            &label,
+            lit,
+            current,
+            lit && !current,
+            "Listen to this HD channel",
+        ) {
+            if i != active {
+                commands.push(UiCommand::SelectProgram(i as u32));
+            }
+            if analog_only {
+                commands.push(UiCommand::SetAnalogFallbackMode(
+                    AnalogFallbackMode::Automatic,
+                ));
+            }
+        }
+    }
+}
+
+fn draw_signal(painter: &egui::Painter, xf: &Xf, state: &AppState, synced: bool) {
+    painter.text(
+        xf.p(150.0, 492.0),
+        Align2::LEFT_CENTER,
+        "Signal",
+        xf.font(12.0),
+        GREY_400,
+    );
+    painter.rect_filled(xf.r(200.0, 485.0, 240.0, 14.0), xf.cr(4.0), GREY_800);
+    let mer = if synced { state.mer.max(0.0) } else { 0.0 };
+    if mer > 0.0 {
+        let w = (mer / 20.0).min(1.0) * 240.0;
+        painter.rect_filled(
+            xf.r(200.0, 485.0, w, 14.0),
+            xf.cr(4.0),
+            if mer >= 8.0 { GREEN } else { AMBER },
+        );
+    }
+    painter.line_segment(
+        [xf.p(296.0, 481.0), xf.p(296.0, 503.0)],
+        xf.stroke(1.5, CHROME),
+    );
+    let txt = if mer > 0.0 {
+        format!("MER {mer:.1}")
+    } else {
+        "\u{2014}".to_string()
+    };
+    painter.text(
+        xf.p(450.0, 492.0),
+        Align2::LEFT_CENTER,
+        txt,
+        xf.font(12.0),
+        CHROME,
+    );
+}
+
+/// Straight-alpha blend between two opaque colors.
+fn mix(a: Color32, b: Color32, t: f32) -> Color32 {
+    let t = t.clamp(0.0, 1.0);
+    let m = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * t).round() as u8;
+    Color32::from_rgb(m(a.r(), b.r()), m(a.g(), b.g()), m(a.b(), b.b()))
+}
+
+/// Index of the preset that matches the tuned station: same frequency and
+/// subchannel if possible, otherwise the first one on that frequency.
+fn tuned_preset(state: &AppState, presets: &[Preset]) -> Option<usize> {
+    let on_freq = |p: &Preset| {
+        p.frequency_mhz > 1.0 && (snap(p.frequency_mhz) - state.frequency_mhz).abs() < 0.05
+    };
+    let six = presets.iter().take(6).enumerate();
+    six.clone()
+        .find(|(_, p)| on_freq(p) && p.program == state.selected_program)
+        .or_else(|| six.clone().find(|(_, p)| on_freq(p)))
+        .map(|(i, _)| i)
+}
+
+/// Bakelite push-button presets set in chrome bezels. The key for the
+/// tuned station sinks in and warms up like a small incandescent bulb.
+#[allow(clippy::too_many_arguments)]
+fn draw_presets(
+    ui: &mut Ui,
+    painter: &egui::Painter,
+    xf: &Xf,
+    state: &AppState,
+    presets: &[Preset],
+    rs: &mut FaceState,
+    busy: bool,
+    commands: &mut Vec<UiCommand>,
+) {
+    let active = tuned_preset(state, presets);
+    if rs.lit_preset.map(|(i, _)| i) != active {
+        rs.lit_preset = active.map(|i| (i, Instant::now()));
+    }
+    // Ease-out over ~450 ms: a filament coming up to brightness.
+    let glow = rs
+        .lit_preset
+        .map(|(_, t)| {
+            let k = (t.elapsed().as_secs_f32() / 0.45).min(1.0);
+            1.0 - (1.0 - k).powi(3)
+        })
+        .unwrap_or(0.0);
+    if glow < 1.0 && rs.lit_preset.is_some() {
+        ui.ctx().request_repaint();
+    }
+
+    for i in 0..6usize {
+        let x = 130.0 + 72.0 * i as f32;
+        let (y, w, h) = (517.0, 60.0, 62.0);
+        let rect = xf.r(x, y, w, h);
+        let preset = presets.get(i).filter(|p| p.frequency_mhz > 1.0);
+        let resp = ui
+            .interact(rect, ui.id().with(("cathedral_preset", i)), Sense::click())
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .on_hover_text("Click to tune. Right-click to save the current station here.");
+        let on = active == Some(i);
+        let sunk = on || resp.is_pointer_button_down_on();
+        let d = if sunk { 3.0 } else { 0.0 };
+        let gl = if on { glow } else { 0.0 };
+
+        // Warm halo spilling out around the bezel.
+        if gl > 0.0 {
+            for r in (1..=5).rev() {
+                let a = (0.05 * gl * 255.0).round() as u8;
+                painter.rect_filled(
+                    rect.expand(xf.len(2.0 + r as f32 * 2.2)),
+                    xf.cr(6.0 + r as f32 * 2.2),
+                    Color32::from_rgba_unmultiplied(0xFA, 0xC7, 0x75, a),
+                );
+            }
+        }
+        // Chrome bezel and the dark well the key sits in.
+        painter.rect_filled(rect.expand(xf.len(3.5)), xf.cr(8.0), CHROME_DARK);
+        painter.rect_filled(rect.expand(xf.len(2.0)), xf.cr(7.0), CHROME);
+        painter.rect_filled(rect, xf.cr(5.0), BLACK);
+        if !sunk {
+            // Shadow lip under a raised key.
+            painter.rect_filled(
+                xf.r(x + 1.5, y + h - 9.0, w - 3.0, 7.0),
+                xf.cr(3.5),
+                GREY_600,
+            );
+        }
+        let face_h = if sunk { 55.0 } else { 50.0 };
+        let face_col = mix(CHROME_HI, AMBER_LIGHT, 0.55 * gl);
+        painter.rect_filled(
+            xf.r(x + 1.5, y + 1.5 + d, w - 3.0, face_h),
+            xf.cr(4.5),
+            face_col,
+        );
+        // Glossy top edge and a tinted bottom edge.
+        painter.rect_filled(
+            xf.r(x + 3.0, y + 3.0 + d, w - 6.0, 3.5),
+            xf.cr(1.75),
+            Color32::from_rgba_unmultiplied(255, 255, 255, if on { 64 } else { 180 }),
+        );
+        let edge = if on {
+            Color32::from_rgba_unmultiplied(0xBA, 0x75, 0x17, (90.0 * gl + 25.0) as u8)
+        } else {
+            GREY_400
+        };
+        painter.rect_filled(
+            xf.r(x + 1.5, y + 1.5 + d + face_h - 3.0, w - 3.0, 3.0),
+            xf.cr(1.5),
+            edge,
+        );
+
+        let letter = char::from(b'A' + i as u8).to_string();
+        painter.text(
+            xf.p(x + w / 2.0, y + 16.0 + d),
+            Align2::CENTER_CENTER,
+            letter,
+            xf.named(SERIF, 12.0),
+            if on { AMBER_DARK } else { GREY_600 },
+        );
+        match preset {
+            Some(p) => {
+                painter.text(
+                    xf.p(x + w / 2.0, y + 32.0 + d),
+                    Align2::CENTER_CENTER,
+                    format!("{:.1}", snap(p.frequency_mhz)),
+                    FontId::new(xf.len(14.0).max(6.0), FontFamily::Proportional),
+                    mix(GREY_900, Color32::from_rgb(0x71, 0x2B, 0x13), gl),
+                );
+                painter.text(
+                    xf.p(x + w / 2.0, y + 45.0 + d),
+                    Align2::CENTER_CENTER,
+                    format!("HD{}", p.program + 1),
+                    xf.font(10.0),
+                    if on { AMBER_DARK } else { CHROME_DARK },
+                );
+                if resp.clicked() && !on {
+                    if busy {
+                        rs.queue(PendingTune::Preset(i));
+                    } else {
+                        rs.pending = None;
+                        rs.seek = None;
+                        rs.settled_at = None;
+                        commands.push(UiCommand::RecallPreset(i));
+                    }
+                }
+            }
+            None => {
+                painter.text(
+                    xf.p(x + w / 2.0, y + 38.0 + d),
+                    Align2::CENTER_CENTER,
+                    "empty",
+                    xf.font(10.0),
+                    GREY_400,
+                );
+            }
+        }
+        if resp.secondary_clicked() {
+            commands.push(UiCommand::SavePreset(i));
+        }
+    }
+}
+
+fn draw_tune_buttons(
+    ui: &mut Ui,
+    painter: &egui::Painter,
+    xf: &Xf,
+    state: &AppState,
+    rs: &mut FaceState,
+    shown: f32,
+) {
+    for (label, dir, seek, x) in [
+        ("\u{25C0} Seek", -1.0_f32, true, 115.0),
+        ("\u{25C0} Tune", -1.0, false, 200.0),
+        ("Tune \u{25B6}", 1.0, false, 395.0),
+        ("Seek \u{25B6}", 1.0, true, 480.0),
+    ] {
+        let rect = xf.r(x, 619.0, 80.0, 28.0);
+        let resp = ui
+            .interact(
+                rect,
+                ui.id().with(("cathedral_tune", x as i32)),
+                Sense::click(),
+            )
+            .on_hover_cursor(egui::CursorIcon::PointingHand);
+        let active = seek && rs.seek.map(|s| s.dir == dir).unwrap_or(false);
+        let face = if resp.is_pointer_button_down_on() || active {
+            CHROME_HI
+        } else {
+            CHROME
+        };
+        painter.rect_filled(rect, xf.cr(14.0), face);
+        painter.rect_stroke(
+            rect,
+            xf.cr(14.0),
+            xf.stroke(2.0, CHROME_DARK),
+            StrokeKind::Middle,
+        );
+        painter.text(
+            rect.center(),
+            Align2::CENTER_CENTER,
+            label,
+            xf.font(13.0),
+            GREY_900,
+        );
+        if resp.clicked() {
+            if seek {
+                if active {
+                    rs.seek = None;
+                } else if state.is_streaming {
+                    rs.pending = None;
+                    rs.seek = Some(Seek {
+                        dir,
+                        hops: 0,
+                        armed_gen: None,
+                    });
+                }
+            } else {
+                rs.queue(PendingTune::Freq(step(shown, 0.2 * dir)));
+            }
+        }
+    }
+}
+
+fn draw_knob(
+    ui: &mut Ui,
+    painter: &egui::Painter,
+    xf: &Xf,
+    state: &AppState,
+    rs: &mut FaceState,
+    commands: &mut Vec<UiCommand>,
+) {
+    let c = xf.p(340.0, 633.0);
+    let rect = Rect::from_center_size(c, Vec2::splat(xf.len(70.0)));
+    let resp = ui
+        .interact(
+            rect,
+            ui.id().with("cathedral_knob"),
+            Sense::click_and_drag(),
+        )
+        .on_hover_cursor(egui::CursorIcon::Grab)
+        .on_hover_text("Drag or scroll for volume. Double-click to mute.");
+    let mut vol = state.volume;
+    if resp.dragged() || resp.drag_started() {
+        rs.knob_dragging = true;
+        if let Some(p) = resp.interact_pointer_pos() {
+            let d = p - c;
+            let deg = d.x.atan2(-d.y).to_degrees().clamp(-135.0, 135.0);
+            vol = (deg + 135.0) / 270.0;
+        }
+    }
+    if resp.drag_stopped() {
+        rs.knob_dragging = false;
+    }
+    if resp.hovered() {
+        let dy = ui.input(|i| i.smooth_scroll_delta.y);
+        if dy != 0.0 {
+            vol = (vol + dy / 40.0 * 0.05).clamp(0.0, 1.0);
+        }
+    }
+    if (vol - state.volume).abs() > 0.001 {
+        commands.push(UiCommand::SetVolume(vol));
+    }
+    if resp.double_clicked() {
+        commands.push(UiCommand::SetMute(!state.muted));
+    }
+
+    painter.circle_filled(c, xf.len(34.0), CHROME_DARK);
+    painter.circle(c, xf.len(28.0), CHROME, xf.stroke(2.0, GREY_600));
+    let a = (-135.0 + vol * 270.0).to_radians();
+    painter.line_segment(
+        [c, c + vec2(a.sin(), -a.cos()) * xf.len(24.0)],
+        Stroke::new(xf.len(4.0), BLACK),
+    );
+    let label = if state.muted {
+        "Muted".to_string()
+    } else {
+        format!("Volume {}", (vol * 100.0).round() as i32)
+    };
+    painter.text(
+        xf.p(340.0, 681.0),
+        Align2::CENTER_CENTER,
+        label,
+        xf.font(11.0),
+        GREY_400,
+    );
+}
+
+fn pane(painter: &egui::Painter, xf: &Xf, rect: Rect) {
+    painter.rect_filled(rect, xf.cr(10.0), GREY_900);
+    painter.rect_stroke(
+        rect,
+        xf.cr(10.0),
+        xf.stroke(4.0, CHROME),
+        StrokeKind::Middle,
+    );
+}
+
+fn draw_now_playing(ui: &mut Ui, painter: &egui::Painter, xf: &Xf, state: &AppState) {
+    pane(painter, xf, xf.r(95.0, 705.0, 240.0, 265.0));
+    painter.text(
+        xf.p(215.0, 723.0),
+        Align2::CENTER_CENTER,
+        "Now playing",
+        xf.font(12.0),
+        GREY_400,
+    );
+    let slot = state.active_program();
+    let image = match state.now_playing_image_mode {
+        NowPlayingImageMode::StationLogo => state
+            .station_logo_paths
+            .get(state.active_idx())
+            .and_then(|p| p.clone()),
+        NowPlayingImageMode::CoverArt => slot.cover_art_path.clone(),
+    }
+    .or_else(|| {
+        state
+            .station_logo_paths
+            .get(state.active_idx())
+            .and_then(|p| p.clone())
+    })
+    .filter(|p| std::path::Path::new(p).exists());
+    let art_rect = xf.r(127.0, 737.0, 176.0, 176.0);
+    match image {
+        Some(path) => {
+            let uri = format!("file:///{}", path.replace('\\', "/"));
+            ui.put(
+                art_rect,
+                egui::Image::new(uri)
+                    .maintain_aspect_ratio(true)
+                    .fit_to_exact_size(art_rect.size())
+                    .corner_radius(xf.cr(4.0)),
+            );
+        }
+        None => {
+            painter.rect_filled(art_rect, xf.cr(4.0), GREY_800);
+            painter.text(
+                art_rect.center(),
+                Align2::CENTER_CENTER,
+                "Waiting for album art",
+                xf.font(12.0),
+                GREY_400,
+            );
+        }
+    }
+    let rds = state.station_info.rds_ticker_text();
+    let (title, artist) = if !slot.title.is_empty() || !slot.artist.is_empty() {
+        (slot.title.clone(), slot.artist.clone())
+    } else {
+        (rds.unwrap_or_default(), String::new())
+    };
+    let clip = painter.with_clip_rect(xf.r(100.0, 915.0, 230.0, 50.0));
+    clip.text(
+        xf.p(215.0, 928.0),
+        Align2::CENTER_CENTER,
+        title,
+        xf.font(13.0),
+        CHROME_HI,
+    );
+    clip.text(
+        xf.p(215.0, 948.0),
+        Align2::CENTER_CENTER,
+        artist,
+        xf.font(12.0),
+        GREY_400,
+    );
+}
+
+fn draw_maps(
+    ui: &mut Ui,
+    painter: &egui::Painter,
+    xf: &Xf,
+    state: &mut AppState,
+    rs: &mut FaceState,
+) {
+    pane(painter, xf, xf.r(345.0, 705.0, 240.0, 265.0));
+    for (i, name) in ["Weather", "Traffic"].iter().enumerate() {
+        let rect = xf.r(357.0 + 110.0 * i as f32, 717.0, 104.0, 26.0);
+        let selected = rs.map_tab == i as u8;
+        painter.rect_filled(rect, xf.cr(13.0), if selected { CHROME } else { GREY_800 });
+        painter.text(
+            rect.center(),
+            Align2::CENTER_CENTER,
+            *name,
+            xf.font(12.0),
+            if selected { GREY_900 } else { GREY_400 },
+        );
+        let resp = ui
+            .interact(rect, ui.id().with(("cathedral_tab", i)), Sense::click())
+            .on_hover_cursor(egui::CursorIcon::PointingHand);
+        if resp.clicked() {
+            rs.map_tab = i as u8;
+        }
+    }
+    let area = xf.r(355.0, 751.0, 220.0, 210.0);
+    let (texture, stamp) = if rs.map_tab == 0 {
+        if let Some(frame) = state.weather_frames.last() {
+            let path = frame.path.clone();
+            let when = frame.captured_at.format("%H:%M").to_string();
+            sync_image_texture(
+                ui,
+                &path,
+                &mut state.weather_texture_path,
+                &mut state.weather_texture,
+                "weather_map",
+            );
+            (state.weather_texture.clone(), Some(when))
+        } else {
+            (None, None)
+        }
+    } else if let Some(path) = state.traffic_map_path.clone() {
+        sync_image_texture(
+            ui,
+            &path,
+            &mut state.traffic_texture_path,
+            &mut state.traffic_texture,
+            "traffic_map",
+        );
+        (
+            state.traffic_texture.clone(),
+            state.traffic_map_last_updated_hhmmss.clone(),
+        )
+    } else {
+        (None, None)
+    };
+    match texture {
+        Some(tex) => {
+            let size = fit_map_size(tex.size_vec2(), area.size());
+            let rect = Rect::from_center_size(area.center(), size);
+            ui.put(
+                rect,
+                egui::Image::new(&tex)
+                    .fit_to_exact_size(size)
+                    .corner_radius(xf.cr(4.0)),
+            );
+            if let Some(t) = stamp {
+                painter.text(
+                    rect.right_bottom() - vec2(xf.len(6.0), xf.len(6.0)),
+                    Align2::RIGHT_BOTTOM,
+                    t,
+                    xf.font(11.0),
+                    CHROME_HI,
+                );
+            }
+        }
+        None => {
+            let what = if rs.map_tab == 0 {
+                "weather"
+            } else {
+                "traffic"
+            };
+            painter.text(
+                xf.p(465.0, 840.0),
+                Align2::CENTER_CENTER,
+                format!("No {what} map"),
+                xf.font(14.0),
+                CHROME,
+            );
+            painter.text(
+                xf.p(465.0, 862.0),
+                Align2::CENTER_CENTER,
+                "from this station yet",
+                xf.font(12.0),
+                CHROME_DARK,
+            );
+        }
+    }
+}
+
+fn draw_spectrum(
+    ui: &mut Ui,
+    painter: &egui::Painter,
+    xf: &Xf,
+    state: &mut AppState,
+    status: &str,
+) {
+    pane(painter, xf, xf.r(95.0, 705.0, 490.0, 265.0));
+    let spec_rect = xf.r(105.0, 715.0, 470.0, 105.0);
+    let wf_rect = xf.r(105.0, 825.0, 470.0, 137.0);
+    painter.rect_filled(spec_rect, xf.cr(3.0), GREY_900);
+    painter.rect_filled(wf_rect, xf.cr(3.0), Color32::from_rgb(4, 5, 10));
+    let p = painter.with_clip_rect(spec_rect);
+
+    const DB_TOP: f32 = -10.0;
+    const DB_BOT: f32 = -100.0;
+    let db_to_y = |db: f32| {
+        let t = ((db - DB_BOT) / (DB_TOP - DB_BOT)).clamp(0.0, 1.0);
+        spec_rect.bottom() - t * spec_rect.height()
+    };
+    for g in 1..4 {
+        let y = spec_rect.top() + spec_rect.height() * g as f32 / 4.0;
+        p.line_segment(
+            [pos2(spec_rect.left(), y), pos2(spec_rect.right(), y)],
+            xf.stroke(1.0, GREY_800),
+        );
+    }
+
+    let snap = &state.spectrum_snapshot;
+    let fs = snap.sample_rate_sps;
+    let has_data = fs > 1.0 && snap.spectrum_db.len() == FFT_SIZE && state.spectrum_tap.is_some();
+    if has_data {
+        // Channel raster with labels.
+        let center = snap.center_freq_hz / 1e6;
+        let half = fs as f64 / 2.0 / 1e6;
+        let first = ((center - half - 87.9) / 0.2).ceil() as i32;
+        let last = ((center + half - 87.9) / 0.2).floor() as i32;
+        for k in first..=last {
+            let mhz = 87.9 + k as f64 * 0.2;
+            let t = ((mhz - (center - half)) / (2.0 * half)) as f32;
+            let x = spec_rect.left() + t * spec_rect.width();
+            p.line_segment(
+                [pos2(x, spec_rect.top()), pos2(x, spec_rect.bottom())],
+                xf.stroke(0.6, GREY_800),
+            );
+            if k % 2 == 0 {
+                p.text(
+                    pos2(x, spec_rect.bottom() - xf.len(2.0)),
+                    Align2::CENTER_BOTTOM,
+                    format!("{mhz:.1}"),
+                    xf.mono(9.0),
+                    GREY_400,
+                );
+            }
+        }
+        // Trace + fill.
+        let spec = &snap.spectrum_db;
+        let cols = (spec_rect.width().round() as usize).clamp(64, FFT_SIZE);
+        let fill = Color32::from_rgba_unmultiplied(55, 138, 221, 90);
+        let mut mesh = Mesh::default();
+        let mut line = Vec::with_capacity(cols);
+        for i in 0..cols {
+            let x = spec_rect.left() + i as f32 / (cols as f32 - 1.0) * spec_rect.width();
+            let b0 = i * FFT_SIZE / cols;
+            let b1 = ((i + 1) * FFT_SIZE / cols).max(b0 + 1).min(FFT_SIZE);
+            let peak = spec[b0..b1]
+                .iter()
+                .cloned()
+                .fold(f32::NEG_INFINITY, f32::max);
+            let y = db_to_y(peak);
+            let idx = mesh.vertices.len() as u32;
+            mesh.vertices.push(Vertex {
+                pos: pos2(x, y),
+                uv: egui::epaint::WHITE_UV,
+                color: fill,
+            });
+            mesh.vertices.push(Vertex {
+                pos: pos2(x, spec_rect.bottom()),
+                uv: egui::epaint::WHITE_UV,
+                color: fill,
+            });
+            if i > 0 {
+                mesh.indices
+                    .extend_from_slice(&[idx - 2, idx - 1, idx + 1, idx - 2, idx + 1, idx]);
+            }
+            line.push(pos2(x, y));
+        }
+        p.add(Shape::mesh(mesh));
+        p.add(Shape::line(
+            line,
+            xf.stroke(1.4, Color32::from_rgb(0x85, 0xB7, 0xEB)),
+        ));
+
+        // Waterfall texture, rebuilt only when the tap advanced.
+        let generation = snap.generation;
+        if state.spectrum_texture.is_none() || state.spectrum_last_drawn_generation != generation {
+            let wf = &snap.waterfall;
+            let head = snap.waterfall_head;
+            let mut pixels = Vec::with_capacity(WATERFALL_ROWS * FFT_SIZE);
+            for r in 0..WATERFALL_ROWS {
+                let ring = (head + WATERFALL_ROWS - 1 - r) % WATERFALL_ROWS;
+                let start = ring * FFT_SIZE;
+                for k in 0..FFT_SIZE {
+                    pixels.push(turbo_colormap(wf[start + k]));
+                }
+            }
+            let img = ColorImage {
+                size: [FFT_SIZE, WATERFALL_ROWS],
+                pixels,
+                source_size: vec2(FFT_SIZE as f32, WATERFALL_ROWS as f32),
+            };
+            match state.spectrum_texture.as_mut() {
+                Some(h) => h.set(img, TextureOptions::LINEAR),
+                None => {
+                    state.spectrum_texture = Some(ui.ctx().load_texture(
+                        "spectrum_waterfall",
+                        img,
+                        TextureOptions::LINEAR,
+                    ));
+                }
+            }
+            state.spectrum_last_drawn_generation = generation;
+        }
+        if let Some(tex) = state.spectrum_texture.as_ref() {
+            let mut mesh = Mesh::with_texture(tex.id());
+            mesh.add_rect_with_uv(
+                wf_rect,
+                Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
+                Color32::WHITE,
+            );
+            painter.add(Shape::mesh(mesh));
+        }
+        // Tuned-frequency marker across both halves (dashed).
+        let x = spec_rect.center().x;
+        for r in [spec_rect, wf_rect] {
+            let dash = xf.len(8.0);
+            let gap = xf.len(6.0);
+            let mut y = r.top();
+            while y < r.bottom() {
+                painter.line_segment(
+                    [pos2(x, y), pos2(x, (y + dash).min(r.bottom()))],
+                    xf.stroke(1.2, RED),
+                );
+                y += dash + gap;
+            }
+        }
+    } else {
+        painter.text(
+            wf_rect.center(),
+            Align2::CENTER_CENTER,
+            "No spectrum yet",
+            xf.font(13.0),
+            GREY_400,
+        );
+    }
+    p.text(
+        spec_rect.left_top() + vec2(xf.len(8.0), xf.len(6.0)),
+        Align2::LEFT_TOP,
+        status,
+        xf.font(13.0),
+        AMBER_LIGHT,
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn snap_lands_on_fm_raster() {
+        assert_eq!(snap(88.0), 87.9);
+        assert_eq!(snap(102.55), 102.5);
+        assert_eq!(snap(120.0), 107.9);
+        assert_eq!(snap(80.0), 87.9);
+    }
+
+    #[test]
+    fn step_wraps_at_band_edges() {
+        assert_eq!(step(107.9, 0.2), 87.9);
+        assert_eq!(step(87.9, -0.2), 107.9);
+        assert_eq!(step(102.5, 0.2), 102.7);
+    }
+
+    #[test]
+    fn clip_keeps_inside_part_of_segment() {
+        let sq = vec![
+            pos2(0.0, 0.0),
+            pos2(10.0, 0.0),
+            pos2(10.0, 10.0),
+            pos2(0.0, 10.0),
+        ];
+        let (a, b) = clip_to_convex(&sq, pos2(-5.0, 5.0), pos2(15.0, 5.0)).unwrap();
+        assert!((a.x - 0.0).abs() < 1e-4 && (b.x - 10.0).abs() < 1e-4);
+        assert!(clip_to_convex(&sq, pos2(-5.0, -5.0), pos2(-1.0, -1.0)).is_none());
+    }
+}

@@ -123,7 +123,7 @@ impl DeviceInfo {
 }
 
 impl SoapySdr {
-    /// Drivers that NRSC5 Studio currently supports for SDR ingest.
+    /// Drivers that Cathedral currently supports for SDR ingest.
     /// Enumeration may discover other Soapy modules (e.g. audio-only
     /// endpoints), but they are intentionally hidden from the SDR picker.
     const SUPPORTED_DRIVERS: &'static [&'static str] = &[
@@ -161,7 +161,7 @@ impl SoapySdr {
         use std::collections::BTreeMap;
 
         let mut diag = String::new();
-        diag.push_str("# NRSC5 Studio SDR diagnostics\n");
+        diag.push_str("# Cathedral SDR diagnostics\n");
         diag.push_str(&format!(
             "# Captured: {:?}\n\n",
             std::time::SystemTime::now()

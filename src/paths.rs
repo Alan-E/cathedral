@@ -2,9 +2,9 @@
 //!
 //! Default ("installed") mode places persistent state under the user's
 //! standard system locations:
-//!   - Config:      `%APPDATA%\nrsc5-studio\`
-//!   - Data/cache:  `%LOCALAPPDATA%\nrsc5-studio\`
-//!   - AAS scratch: `%TEMP%\nrsc5-studio-aas\`
+//!   - Config:      `%APPDATA%\cathedral\`
+//!   - Data/cache:  `%LOCALAPPDATA%\cathedral\`
+//!   - AAS scratch: `%TEMP%\cathedral-aas\`
 //!   - eframe persistence (window + dock layout): eframe default
 //!
 //! Portable mode is enabled by placing a `portable.txt` marker file beside
@@ -22,11 +22,11 @@ use std::path::PathBuf;
 use std::sync::OnceLock;
 
 const MARKER_FILENAME: &str = "portable.txt";
-const APP_DIRNAME: &str = "nrsc5-studio";
+const APP_DIRNAME: &str = "cathedral";
 const PORTABLE_DATA_DIR: &str = "data";
 /// AAS scratch dir name under `%TEMP%` (installed mode). Named to match
 /// `APP_DIRNAME` so the app's scratch space is recognizable to users.
-const AAS_DIR_NAME: &str = "nrsc5-studio-aas";
+const AAS_DIR_NAME: &str = "cathedral-aas";
 
 fn portable_root() -> Option<&'static PathBuf> {
     static CACHED: OnceLock<Option<PathBuf>> = OnceLock::new();
@@ -176,7 +176,7 @@ pub fn play_log_path() -> Option<PathBuf> {
 /// [`crate::sdr::gain_cache`].
 ///
 /// Portable mode: `<exe_dir>\data\gain-cache.ron`.
-/// Installed mode: `%LOCALAPPDATA%\nrsc5-studio\gain-cache.ron`.
+/// Installed mode: `%LOCALAPPDATA%\cathedral\gain-cache.ron`.
 pub fn gain_cache_path() -> Option<PathBuf> {
     Some(data_root()?.join("gain-cache.ron"))
 }
@@ -189,7 +189,7 @@ pub fn gain_cache_path() -> Option<PathBuf> {
 /// converged outcome, the trace is purely diagnostic).
 ///
 /// Portable mode: `<exe_dir>\data\agc-trace.log`.
-/// Installed mode: `%LOCALAPPDATA%\nrsc5-studio\agc-trace.log`.
+/// Installed mode: `%LOCALAPPDATA%\cathedral\agc-trace.log`.
 pub fn agc_trace_path() -> Option<PathBuf> {
     Some(data_root()?.join("agc-trace.log"))
 }
@@ -200,7 +200,7 @@ pub fn agc_trace_path() -> Option<PathBuf> {
 /// triaged without rebuilding the app.
 ///
 /// Portable mode: `<exe_dir>\data\sdr-diagnostics.txt`.
-/// Installed mode: `%APPDATA%\nrsc5-studio\sdr-diagnostics.txt`.
+/// Installed mode: `%APPDATA%\cathedral\sdr-diagnostics.txt`.
 pub fn sdr_diagnostics_file() -> Option<PathBuf> {
     Some(data_root()?.join("sdr-diagnostics.txt"))
 }

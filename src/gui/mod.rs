@@ -1,4 +1,6 @@
-pub mod dock;
+pub mod commands;
+pub mod face;
+pub mod images;
 pub mod state;
 
 /// App accent color, picked to remain legible in both themes.

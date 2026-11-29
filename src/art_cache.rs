@@ -8,7 +8,7 @@
 //! Layout under `dirs::data_local_dir()` (e.g. `%LOCALAPPDATA%` on Windows):
 //!
 //! ```text
-//! nrsc5-studio/
+//! cathedral/
 //!   art-cache/
 //!     history.ron        ← manifest (this file)
 //!     a1b2c3d4....jpg    ← one file per unique cover
@@ -67,7 +67,7 @@ pub struct ArtCache {
 
 impl ArtCache {
     /// Resolve and create the cache directory. In installed mode this is
-    /// under `%LOCALAPPDATA%\nrsc5-studio\art-cache`; in portable mode
+    /// under `%LOCALAPPDATA%\cathedral\art-cache`; in portable mode
     /// it's `<exe_dir>\data\art-cache`. Returns `None` if path resolution
     /// or directory creation fails (very rare — e.g. read-only profile).
     pub fn new() -> Option<Self> {

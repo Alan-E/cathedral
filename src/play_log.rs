@@ -2,7 +2,7 @@
 //!
 //! Records every observed `(title, artist)` play on a station with a
 //! wall-clock timestamp. Survives restarts via a RON file under
-//! `<data>/play-log.ron` (`%LOCALAPPDATA%\\nrsc5-studio\\` installed, or
+//! `<data>/play-log.ron` (`%LOCALAPPDATA%\\cathedral\\` installed, or
 //! `<exe>\\data\\` portable). Entries older than the configured retention
 //! window are pruned on every push and on load. The window defaults to
 //! 24 hours and is configurable via [`AppConfig::play_log_retention_hours`].
@@ -267,10 +267,10 @@ pub fn fmt_local_rfc3339(ts_millis: i64) -> String {
 }
 
 /// Build the default CSV filename used as the initial filename in the
-/// Save-As dialog: `nrsc5-studio-playlog-<YYYYMMDD-HHMMSS>.csv`.
+/// Save-As dialog: `cathedral-playlog-<YYYYMMDD-HHMMSS>.csv`.
 pub fn suggested_csv_filename() -> String {
     let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S").to_string();
-    format!("nrsc5-studio-playlog-{stamp}.csv")
+    format!("cathedral-playlog-{stamp}.csv")
 }
 
 /// Snap an arbitrary retention value to the supported range.
