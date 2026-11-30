@@ -990,7 +990,10 @@ impl Nrsc5App {
             .map(|t| now.duration_since(t) >= Duration::from_millis(2000))
             .unwrap_or(true);
 
-        if due && !self.sdr_probe_in_flight {
+        // No probing while the radio plays: the stream already proves a
+        // device is present, and the probe's USB scan and service query
+        // are needless system activity every two seconds.
+        if due && !self.sdr_probe_in_flight && !self.app_state.is_streaming {
             self.app_state.sdr_last_probed = Some(now);
             self.sdr_probe_in_flight = true;
             let tx = self.sdr_probe_tx.clone();

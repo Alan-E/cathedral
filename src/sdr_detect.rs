@@ -218,8 +218,7 @@ pub fn soapy_supported_count() -> Option<u32> {
 ///
 /// Querying the service state is the cheap, reliable signal: an
 /// unprivileged user can call `OpenSCManager(SC_MANAGER_CONNECT)` +
-/// `OpenService(SERVICE_QUERY_STATUS)` (or, in our case, `sc.exe
-/// query`) without admin rights. Starting / stopping the service
+/// `OpenService(SERVICE_QUERY_STATUS)` without admin rights. Starting / stopping the service
 /// *would* need admin (`SERVICE_START` / `SERVICE_STOP`), so we
 /// don't try — we just surface the state so the user can flip it via
 /// Services.msc themselves.
@@ -266,55 +265,72 @@ pub enum SdrplayServiceState {
 /// * `Some(Stopped | Pending | Other)` — SDRplay support is present
 ///   but currently unusable. UI shows an actionable hint.
 ///
-/// Implementation note: we shell out to `sc.exe query` (a stock
-/// Windows tool that ships in every supported SKU) rather than pull
-/// in `windows-sys` just for `OpenSCManager` / `QueryServiceStatus`.
-/// One subprocess per ~2 s probe tick is well within the budget and
-/// avoids growing the dependency graph. `CREATE_NO_WINDOW` keeps the
-/// transient console invisible.
+/// Calls the Service Control Manager directly (advapi32, part of every
+/// Windows install) with connect / query-status rights only, which any
+/// user has. No child process is started.
 #[cfg(target_os = "windows")]
 pub fn sdrplay_service_state() -> Option<SdrplayServiceState> {
-    use std::os::windows::process::CommandExt;
-    use std::process::Command;
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    const SDRPLAY_SERVICE_NAME: &str = "SDRplayAPIService";
-    let out = Command::new("sc.exe")
-        .args(["query", SDRPLAY_SERVICE_NAME])
-        .creation_flags(CREATE_NO_WINDOW)
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        // sc returns exit 1060 ("service does not exist") when the
-        // service isn't installed. Treat any non-success as "no
-        // SDRplay API installed" — we don't want to surface false
-        // positives.
-        return None;
+    use std::ffi::c_void;
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct ServiceStatus {
+        service_type: u32,
+        current_state: u32,
+        controls_accepted: u32,
+        win32_exit_code: u32,
+        service_specific_exit_code: u32,
+        check_point: u32,
+        wait_hint: u32,
     }
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    for line in stdout.lines() {
-        // The line we want looks like:
-        //   "        STATE              : 4  RUNNING"
-        // Match on the "STATE" key (LHS of the first colon) so we
-        // don't confuse it with other lines that happen to contain
-        // the word.
-        let trimmed = line.trim_start();
-        if let Some(idx) = trimmed.find(':') {
-            if trimmed[..idx].trim_end() != "STATE" {
-                continue;
-            }
-            let rhs = trimmed[idx + 1..].trim();
-            // RHS is e.g. "4  RUNNING" — the second whitespace token
-            // is the human-readable state word.
-            let word = rhs.split_whitespace().nth(1).unwrap_or("");
-            return Some(match word {
-                "RUNNING" => SdrplayServiceState::Running,
-                "STOPPED" => SdrplayServiceState::Stopped,
-                "START_PENDING" | "STOP_PENDING" => SdrplayServiceState::Pending,
-                _ => SdrplayServiceState::Other,
-            });
+
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn OpenSCManagerW(machine: *const u16, database: *const u16, access: u32) -> *mut c_void;
+        fn OpenServiceW(scm: *mut c_void, name: *const u16, access: u32) -> *mut c_void;
+        fn QueryServiceStatus(service: *mut c_void, status: *mut ServiceStatus) -> i32;
+        fn CloseServiceHandle(handle: *mut c_void) -> i32;
+    }
+
+    const SC_MANAGER_CONNECT: u32 = 0x0001;
+    const SERVICE_QUERY_STATUS: u32 = 0x0004;
+    const SERVICE_STOPPED: u32 = 1;
+    const SERVICE_START_PENDING: u32 = 2;
+    const SERVICE_STOP_PENDING: u32 = 3;
+    const SERVICE_RUNNING: u32 = 4;
+
+    let name: Vec<u16> = "SDRplayAPIService"
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    // SAFETY: plain Win32 calls with a NUL-terminated name and a
+    // correctly sized out-struct; every handle opened here is closed
+    // before returning.
+    unsafe {
+        let scm = OpenSCManagerW(std::ptr::null(), std::ptr::null(), SC_MANAGER_CONNECT);
+        if scm.is_null() {
+            return None;
         }
+        let svc = OpenServiceW(scm, name.as_ptr(), SERVICE_QUERY_STATUS);
+        if svc.is_null() {
+            // Not installed (or not visible to this user).
+            CloseServiceHandle(scm);
+            return None;
+        }
+        let mut status = ServiceStatus::default();
+        let ok = QueryServiceStatus(svc, &mut status) != 0;
+        CloseServiceHandle(svc);
+        CloseServiceHandle(scm);
+        if !ok {
+            return None;
+        }
+        Some(match status.current_state {
+            SERVICE_RUNNING => SdrplayServiceState::Running,
+            SERVICE_STOPPED => SdrplayServiceState::Stopped,
+            SERVICE_START_PENDING | SERVICE_STOP_PENDING => SdrplayServiceState::Pending,
+            _ => SdrplayServiceState::Other,
+        })
     }
-    None
 }
 
 #[cfg(not(target_os = "windows"))]
