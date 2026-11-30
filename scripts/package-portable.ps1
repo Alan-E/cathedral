@@ -14,22 +14,22 @@ $Version = ([regex]::Match($CargoToml, '(?m)^\s*version\s*=\s*"([^"]+)"')).Group
 if (-not $Version) { $Version = "0.0.0" }
 
 $TargetDir = Join-Path $Root "target\$Target\$Configuration"
-if (-not (Test-Path (Join-Path $TargetDir "nrsc5-studio.exe"))) {
-    throw "Binary not found: $TargetDir\nrsc5-studio.exe. Build it first with: .\scripts\cargo-gnu.ps1 -Configuration $Configuration"
+if (-not (Test-Path (Join-Path $TargetDir "cathedral.exe"))) {
+    throw "Binary not found: $TargetDir\cathedral.exe. Build it first with: .\scripts\cargo-gnu.ps1 -Configuration $Configuration"
 }
 
-$OutName = "nrsc5-studio-$Version-windows-x64"
+$OutName = "cathedral-$Version-windows-x64"
 $OutDir  = Join-Path $Root "dist\$OutName"
 
 if (Test-Path $OutDir) { Remove-Item $OutDir -Recurse -Force }
 New-Item -ItemType Directory -Path $OutDir -Force | Out-Null
 
 # Application binary
-Copy-Item -Path (Join-Path $TargetDir "nrsc5-studio.exe") -Destination $OutDir -Force
+Copy-Item -Path (Join-Path $TargetDir "cathedral.exe") -Destination $OutDir -Force
 
 # Native dependencies. Layout:
 #
-#   <exe_dir>\nrsc5-studio.exe
+#   <exe_dir>\cathedral.exe
 #   <exe_dir>\libSoapySDR.dll        -- load-time import of the exe
 #   <exe_dir>\libnrsc5.dll           -- load-time import of the exe
 #                                       (#[link(name = "nrsc5")] in src/ffi/api.rs;
@@ -124,7 +124,7 @@ if (Test-Path (Join-Path $Root "res\map.png")) {
     Copy-Item -Path (Join-Path $Root "res\map.png") -Destination $ResOutDir -Force
 }
 
-# Portable-mode marker. Its presence beside nrsc5-studio.exe makes the
+# Portable-mode marker. Its presence beside cathedral.exe makes the
 # app write all persistent state (config, art cache, play log, dock
 # layout, traffic/weather scratch) into a `data\` folder next to the
 # executable instead of into %APPDATA% / %LOCALAPPDATA%. Shipping it by
@@ -141,6 +141,12 @@ foreach ($doc in @("README.md", "LICENSE", "COPYING.GPL-3.0", "THIRD_PARTY_NOTIC
     if (Test-Path $src) {
         Copy-Item -Path $src -Destination $OutDir -Force
     }
+}
+# Font licenses (OFL / Apache require the license to travel with the font).
+$FontsOut = Join-Path $OutDir "fonts"
+New-Item -ItemType Directory -Force -Path $FontsOut | Out-Null
+foreach ($doc in @("README.md", "Gelasio-OFL.txt", "Yellowtail-LICENSE.txt")) {
+    Copy-Item -Path (Join-Path $Root "res\fonts\$doc") -Destination $FontsOut -Force
 }
 
 Write-Host "Portable package created at: $OutDir"

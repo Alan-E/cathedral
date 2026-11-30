@@ -1,5 +1,5 @@
 name: Bug report
-description: Report a defect in NRSC5 Studio
+description: Report a defect in Cathedral
 labels: ["bug"]
 body:
   - type: markdown

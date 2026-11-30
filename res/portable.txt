@@ -1,6 +1,6 @@
-This file enables portable mode for NRSC5 Studio.
+This file enables portable mode for Cathedral.
 
-When this file is present beside nrsc5-studio.exe, the app writes all of
+When this file is present beside cathedral.exe, the app writes all of
 its persistent state into the `data\` subfolder beside the executable
 instead of into the user profile (`%APPDATA%` / `%LOCALAPPDATA%`):
 

@@ -2,7 +2,7 @@
 name = "cathedral"
 version = "0.1.0"
 edition = "2021"
-authors = ["LTCAshraven"]
+authors = ["LTCAshraven", "Alan-E"]
 license = "MIT"
 description = "A vintage cathedral-style HD Radio (NRSC-5) and FM receiver for RTL-SDR and SDRplay, based on NRSC5 Studio."
 readme = "README.md"
@@ -138,8 +138,8 @@ opt-level = 3
 # ---------------------------------------------------------------------------
 
 [package.metadata.deb]
-maintainer = "LTCAshraven <ltcashraven@users.noreply.github.com>"
-copyright = "2025-2026, LTCAshraven. MIT licensed."
+maintainer = "Alan-E <15856664+Alan-E@users.noreply.github.com>"
+copyright = "2025-2026, LTCAshraven; 2026, Alan-E. MIT licensed."
 license-file = ["LICENSE", "0"]
 extended-description = """\
 Cathedral is a vintage-style desktop receiver for HD Radio (NRSC-5) broadcasts.

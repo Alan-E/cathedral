@@ -1,6 +1,6 @@
 name: CI
 
-# Continuous integration for NRSC5 Studio.
+# Continuous integration for Cathedral.
 #
 # The Windows build is the project's primary target, but it depends on a
 # bundled llvm-mingw toolchain plus an MSYS2 install with hardcoded

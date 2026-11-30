@@ -2,13 +2,13 @@
 
 ## Supported versions
 
-NRSC5 Studio is developed as a rolling release. Security fixes land on the
+Cathedral is developed as a rolling release. Security fixes land on the
 latest published version; there are no long-term maintenance branches for
 older releases.
 
 | Version | Supported |
 |---------|-----------|
-| Latest `0.6.x` | ✅ |
+| Latest `0.1.x` | ✅ |
 | Older releases | ❌ (please upgrade) |
 
 ## Reporting a vulnerability
@@ -18,7 +18,7 @@ older releases.
 Report privately through GitHub's built-in vulnerability reporting:
 
 1. Go to the repository's **Security** tab →
-   <https://github.com/LTCAshraven/nrsc5-studio/security/advisories>
+   <https://github.com/Alan-E/cathedral/security/advisories>
 2. Click **Report a vulnerability** and fill in the advisory form.
 
 This opens a private channel visible only to you and the maintainers.
@@ -59,7 +59,7 @@ to:
 
 ## Bundled native components
 
-NRSC5 Studio links against native libraries that are built from upstream
+Cathedral links against native libraries that are built from upstream
 sources and shipped in the release bundle:
 
 - `libnrsc5` (the HD Radio decoder), which statically embeds **FFTW**,
@@ -69,7 +69,7 @@ sources and shipped in the release bundle:
 If a vulnerability originates in one of these upstream projects, please also
 consider reporting it to the respective upstream maintainer. We will pick up
 security-relevant upstream releases and rebuild the bundled libraries as part
-of a new NRSC5 Studio release. The pinned upstream versions and their
+of a new Cathedral release. The pinned upstream versions and their
 licenses are documented in [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md).
 
 ## Dependency scanning

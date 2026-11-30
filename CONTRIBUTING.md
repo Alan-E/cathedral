@@ -1,6 +1,6 @@
-# Contributing to NRSC5 Studio
+# Contributing to Cathedral
 
-Thanks for your interest in improving NRSC5 Studio! This project is a native
+Thanks for your interest in improving Cathedral! This project is a native
 Windows/Linux desktop receiver for HD Radio (NRSC-5), wrapping the `nrsc5`
 decoder in a Rust/egui GUI. Contributions of all kinds are welcome — bug
 reports, hardware-compatibility feedback, documentation, and code.

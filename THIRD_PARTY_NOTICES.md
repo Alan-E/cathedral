@@ -1,6 +1,6 @@
 # Third-Party Notices
 
-NRSC5 Studio is distributed with several third-party binaries that have their
+Cathedral is distributed with several third-party binaries that have their
 own licenses. This file documents them and points to their corresponding
 source code, as required by the GNU General Public License and the GNU
 Lesser General Public License under which most of these components are
@@ -8,12 +8,12 @@ released.
 
 ## Licensing summary
 
-- The **Rust source code** of NRSC5 Studio is licensed under the **MIT
+- The **Rust source code** of Cathedral is licensed under the **MIT
   License** — see [LICENSE](LICENSE). MIT-licensed reuse of the source
   (including in non-GPL projects, as long as it is not linked against
   libnrsc5 or the other GPL components listed below) is welcomed.
-- The **distributed binary** of NRSC5 Studio (the `nrsc5-studio.exe` in
-  the Windows portable zip, the `nrsc5-studio` ELF in the Linux .deb /
+- The **distributed binary** of Cathedral (the `cathedral.exe` in
+  the Windows portable zip, the `cathedral` ELF in the Linux .deb /
   .rpm, and the matching DLLs / shared objects shipped alongside it)
   links against `libnrsc5` (GPL-3.0) at load time and is therefore a
   **combined work distributed under the terms of GPL-3.0**. A copy of
@@ -32,7 +32,7 @@ code" below).
 ## Bundled runtime binaries
 
 These files ship in the portable Windows zip and the Linux .deb / .rpm.
-They are unmodified copies of upstream releases. NRSC5 Studio links
+They are unmodified copies of upstream releases. Cathedral links
 against `libnrsc5` directly via the platform dynamic linker
 (`#[link(name = "nrsc5")]`); the remaining libraries below are loaded
 transitively by `libnrsc5`, the SoapySDR plugin modules, or the C
@@ -135,7 +135,8 @@ long as the binary itself is hosted there.
 
 | Component | Version | Corresponding source |
 |---|---|---|
-| NRSC5 Studio (this project) | matches the release tag | <https://github.com/LTCAshraven/nrsc5-studio> at tag `v<version>` |
+| Cathedral (this project) | matches the release tag | <https://github.com/Alan-E/cathedral> at tag `v<version>` |
+| NRSC5 Studio (upstream of Cathedral, MIT) | as merged into this repository | <https://github.com/LTCAshraven/nrsc5-studio> |
 | libnrsc5 | `v3.2.0` | <https://github.com/theori-io/nrsc5/releases/tag/v3.2.0> |
 | FFTW3 (embedded in libnrsc5) | `3.3.10` | <https://www.fftw.org/fftw-3.3.10.tar.gz> |
 | libusb (embedded in libnrsc5) | `v1.0.27` | <https://github.com/libusb/libusb/releases/tag/v1.0.27> |
@@ -147,7 +148,7 @@ long as the binary itself is hosted there.
 | GCC runtime libraries (libgcc, libstdc++, libwinpthread) | as bundled in llvm-mingw 20260505 | <https://github.com/mstorsjo/llvm-mingw/releases/tag/20260505> |
 | LLVM libunwind | as bundled in llvm-mingw 20260505 | <https://github.com/mstorsjo/llvm-mingw/releases/tag/20260505> |
 
-NRSC5 Studio ships these third-party binaries unmodified. The Windows
+Cathedral ships these third-party binaries unmodified. The Windows
 build script for `libnrsc5.dll` is in this repository at
 [scripts/build-nrsc5-msys2.ps1](scripts/build-nrsc5-msys2.ps1) and pins
 the upstream tag explicitly; that script, plus the upstream
@@ -155,14 +156,14 @@ the upstream tag explicitly; that script, plus the upstream
 source for the bundled `libnrsc5.dll`.
 
 If any upstream source URL becomes unreachable for any reason, please
-open an issue on the [NRSC5 Studio GitHub repository](https://github.com/LTCAshraven/nrsc5-studio)
+open an issue on the [Cathedral GitHub repository](https://github.com/Alan-E/cathedral)
 and a matching snapshot will be provided.
 
 ---
 
 ## Rust dependencies
 
-NRSC5 Studio's executable statically links a number of MIT- or Apache-2.0-
+Cathedral's executable statically links a number of MIT- or Apache-2.0-
 licensed Rust crates at build time. None of these introduce additional
 redistribution obligations beyond preserving their copyright notices, which
 this section is intended to satisfy.
@@ -183,3 +184,22 @@ Notable runtime dependencies (full list in [Cargo.lock](Cargo.lock)):
 | `anyhow`, `thiserror` | MIT OR Apache-2.0 | <https://github.com/dtolnay> |
 
 A complete dependency tree with exact versions is available via `cargo tree`.
+
+---
+
+## Upstream project
+
+Cathedral is based on [NRSC5 Studio](https://github.com/LTCAshraven/nrsc5-studio) by LTCAshraven,
+MIT licensed. Its copyright notice is kept in [LICENSE](LICENSE).
+
+---
+
+## Bundled fonts
+
+Embedded in the executable at build time; license texts are in
+[res/fonts](res/fonts/README.md) and are copied into the portable zip.
+
+| Font | Author | License |
+|---|---|---|
+| Gelasio | Eben Sorkin / The Gelasio Project Authors | SIL Open Font License 1.1 |
+| Yellowtail | Astigmatic | Apache License 2.0 |

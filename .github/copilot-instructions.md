@@ -1,8 +1,8 @@
-# Copilot Instructions — NRSC5 Studio
+# Copilot Instructions — Cathedral
 
 ## What this project is
 
-NRSC5 Studio is a native Windows/Linux desktop app for HD Radio reception via RTL-SDR or SDRplay dongles. It wraps the `nrsc5` C decoder in a Rust/egui GUI with real-time DSP (spectrum, AGC, constellation), album-art collage, traffic/weather maps, and Opus recording.
+Cathedral is a native Windows/Linux desktop app for HD Radio reception via RTL-SDR or SDRplay dongles. It wraps the `nrsc5` C decoder in a Rust/egui GUI with real-time DSP (spectrum, AGC, constellation), album-art collage, traffic/weather maps, and Opus recording.
 
 ## Build
 
