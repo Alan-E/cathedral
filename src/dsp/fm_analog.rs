@@ -440,6 +440,11 @@ struct RdsGroupDecoder {
     ps_prev: [u8; 8],
     ps_prev_valid: [bool; 8],
     last_emitted: Option<[u8; 8]>,
+    /// Per segment: received again, confirmed, with no change since the
+    /// name last changed. The name is only published once all four are
+    /// set, so a station switching names mid-cycle (dynamic PS) never
+    /// shows a half-old, half-new mix such as "Se4.9".
+    ps_stable: [bool; 4],
     /// RadioText assembly buffer (group 2). Up to 64 characters for 2A,
     /// 32 for 2B. Same per-character double-confirmation as PS.
     rt: [u8; 64],
@@ -467,6 +472,7 @@ impl RdsGroupDecoder {
             ps_prev: [b' '; 8],
             ps_prev_valid: [false; 8],
             last_emitted: None,
+            ps_stable: [false; 4],
             rt: [b' '; 64],
             rt_valid: [false; 64],
             rt_prev: [b' '; 64],
@@ -548,17 +554,26 @@ impl RdsGroupDecoder {
         // segment. This rejects the isolated single-character errors that
         // slip past the block CRC (undetected roughly 1 in 1024) and that
         // otherwise pollute the dynamic-PS scroll with garbled variants.
+        let mut changed = false;
         for (offset, &c) in pair.iter().enumerate() {
             let p = idx + offset;
             if self.ps_prev_valid[p] && self.ps_prev[p] == c {
+                if !self.ps_valid[p] || self.ps[p] != c {
+                    changed = true;
+                }
                 self.ps[p] = c;
                 self.ps_valid[p] = true;
             }
             self.ps_prev[p] = c;
             self.ps_prev_valid[p] = true;
         }
+        if changed {
+            self.ps_stable = [false; 4];
+        } else if (0..2).all(|o| self.ps_valid[idx + o] && self.ps[idx + o] == pair[o]) {
+            self.ps_stable[segment] = true;
+        }
 
-        if !self.ps_valid.iter().all(|&v| v) {
+        if !self.ps_valid.iter().all(|&v| v) || !self.ps_stable.iter().all(|&v| v) {
             return None;
         }
         if !self.ps.iter().all(|&b| is_rds_printable(b)) {
@@ -1196,6 +1211,24 @@ mod tests {
             }
         }
         assert_eq!(emitted.as_deref(), Some("TESTPS12"));
+
+        // Switching names (dynamic PS) must never publish a mix of the
+        // old and new name, only the complete new one.
+        let next = b"104.9   ";
+        let mut seen = Vec::new();
+        for _ in 0..4 {
+            for seg in 0u16..4 {
+                push_block(&mut dec, 0x1234, super::RDS_OFFSET_A);
+                push_block(&mut dec, seg, super::RDS_OFFSET_B);
+                push_block(&mut dec, 0x0000, super::RDS_OFFSET_C);
+                let c0 = next[(seg * 2) as usize] as u16;
+                let c1 = next[(seg * 2 + 1) as usize] as u16;
+                if let Some(text) = push_block(&mut dec, (c0 << 8) | c1, super::RDS_OFFSET_D) {
+                    seen.push(text);
+                }
+            }
+        }
+        assert_eq!(seen, vec!["104.9".to_string()]);
     }
 
     #[test]

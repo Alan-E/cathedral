@@ -456,9 +456,14 @@ fn status_line(
     if !state.is_streaming {
         return "Radio off. Press the power button.".to_string();
     }
+    let rds = state
+        .show_rds_on_spectrum
+        .then(|| state.station_info.rds_ticker_text())
+        .flatten()
+        .map(|t| format!("FM \u{00B7} {t}"));
     if state.analog_fallback_mode == AnalogFallbackMode::AnalogOnly {
         return if carrier {
-            "Analog FM (HD off)".to_string()
+            rds.unwrap_or_else(|| "Analog FM (HD off)".to_string())
         } else {
             "Analog FM (HD off) \u{00B7} no station here".to_string()
         };
@@ -469,7 +474,7 @@ fn status_line(
     let waited = rs.settled_at.map(|t| t.elapsed()).unwrap_or_default();
     match (carrier, waited < HD_WAIT) {
         (true, true) => "Listening for HD".to_string(),
-        (true, false) => "Analog only".to_string(),
+        (true, false) => rds.unwrap_or_else(|| "Analog only".to_string()),
         (false, true) => "Listening".to_string(),
         (false, false) => "No station here".to_string(),
     }
@@ -704,18 +709,37 @@ fn draw_dial(
     } else {
         String::new()
     };
-    let line = match (cs.is_empty(), sub.is_empty()) {
-        (false, false) => format!("{cs} \u{00B7} {sub}"),
-        (false, true) => cs,
-        (true, _) => sub,
+    // On a settled analog station with "Show RDS data" on, the line is
+    // just the RDS station name, changing as the station sends it.
+    let rds_name = (state.show_rds_on_spectrum && sub == "analog")
+        .then(|| state.station_info.rds_program_service.clone())
+        .flatten();
+    let line = match rds_name {
+        Some(ps) => ps,
+        None => match (cs.is_empty(), sub.is_empty()) {
+            (false, false) => format!("{cs} \u{00B7} {sub}"),
+            (false, true) => cs,
+            (true, _) => sub,
+        },
     };
-    painter.text(
-        xf.p(340.0, 299.0),
-        Align2::CENTER_CENTER,
-        line,
-        xf.font(11.0),
-        CHROME,
-    );
+    let galley = painter.layout_no_wrap(line, xf.font(11.0), CHROME);
+    let room = xf.len(104.0);
+    let y = xf.p(340.0, 299.0).y - galley.size().y / 2.0;
+    if galley.size().x <= room {
+        let x = xf.p(340.0, 299.0).x - galley.size().x / 2.0;
+        painter.galley(egui::pos2(x, y), galley, CHROME);
+    } else {
+        // Marquee inside the readout window for text wider than it.
+        let left = xf.p(288.0, 299.0).x;
+        let clip = Rect::from_min_size(egui::pos2(left, y), vec2(room, galley.size().y));
+        let cp = painter.with_clip_rect(clip.intersect(painter.clip_rect()));
+        let span = galley.size().x + xf.len(30.0);
+        let t = ui.input(|i| i.time) as f32;
+        let x = left - ((t * xf.len(25.0)) % span);
+        cp.galley(egui::pos2(x, y), galley.clone(), CHROME);
+        cp.galley(egui::pos2(x + span, y), galley, CHROME);
+        ui.ctx().request_repaint_after(Duration::from_millis(33));
+    }
 
     // Pilot lamps.
     let lamp = |x: f32, lit: bool, color: Color32, label: &str| {
@@ -2147,13 +2171,24 @@ fn draw_spectrum(
             GREY_400,
         );
     }
-    p.text(
-        spec_rect.left_top() + vec2(xf.len(8.0), xf.len(6.0)),
-        Align2::LEFT_TOP,
-        status,
-        xf.font(13.0),
-        AMBER_LIGHT,
-    );
+    let galley = p.layout_no_wrap(status.to_owned(), xf.font(13.0), AMBER_LIGHT);
+    let origin = spec_rect.left_top() + vec2(xf.len(8.0), xf.len(6.0));
+    let room = spec_rect.width() - xf.len(16.0);
+    if galley.size().x <= room {
+        p.galley(origin, galley, AMBER_LIGHT);
+    } else {
+        // Marquee: scroll left at 30 points a second with a gap, so long
+        // RDS RadioText stays readable inside the pane.
+        let clip = Rect::from_min_size(origin, vec2(room, galley.size().y));
+        let cp = p.with_clip_rect(clip.intersect(p.clip_rect()));
+        let gap = xf.len(40.0);
+        let span = galley.size().x + gap;
+        let t = ui.input(|i| i.time) as f32;
+        let x = -((t * xf.len(30.0)) % span);
+        cp.galley(origin + vec2(x, 0.0), galley.clone(), AMBER_LIGHT);
+        cp.galley(origin + vec2(x + span, 0.0), galley, AMBER_LIGHT);
+        ui.ctx().request_repaint_after(Duration::from_millis(33));
+    }
 }
 
 #[cfg(test)]

@@ -384,6 +384,7 @@ impl Nrsc5App {
                 manual_gain_tenths: config.manual_gain_tenths,
                 agc_amp_target_dbfs_override: config.agc_amp_target_dbfs_override,
                 show_hd5_hd8: config.show_hd5_hd8,
+                show_rds_on_spectrum: config.show_rds_on_spectrum,
                 preset_slot_count: config.preset_slot_count.clamp(1, 48),
                 recording_mode: config.recording_mode,
                 // Default to "present" + "probe available" so the no-SDR
@@ -3054,6 +3055,11 @@ impl Nrsc5App {
                 self.config.auto_start_on_launch = enabled;
                 save_config(&self.config);
             }
+            UiCommand::SetShowRdsOnSpectrum(enabled) => {
+                self.config.show_rds_on_spectrum = enabled;
+                self.app_state.show_rds_on_spectrum = enabled;
+                save_config(&self.config);
+            }
             UiCommand::SetGainMode(mode) => {
                 if self.config.gain_mode == mode {
                     self.app_state.gain_mode = mode;
@@ -4257,6 +4263,26 @@ impl Nrsc5App {
         );
         if auto_start_resp.changed() {
             commands.push(UiCommand::SetAutoStartOnLaunch(auto_start));
+        }
+
+        ui.add_space(12.0);
+        ui.heading("Spectrum");
+        ui.add_space(4.0);
+        let mut show_rds = self.config.show_rds_on_spectrum;
+        let rds_resp = ui.checkbox(&mut show_rds, "Show RDS data on Spectrum");
+        ui.label(
+            egui::RichText::new(
+                "On an analog FM station, the line above the spectrum shows \
+                 the station's RDS text (usually the song) once it settles, \
+                 and the dial readout shows its RDS station name. Off keeps \
+                 \u{201C}Analog FM (HD off)\u{201D}, \u{201C}analog\u{201D} \
+                 and the other status messages.",
+            )
+            .small()
+            .color(egui::Color32::from_gray(140)),
+        );
+        if rds_resp.changed() {
+            commands.push(UiCommand::SetShowRdsOnSpectrum(show_rds));
         }
     }
 

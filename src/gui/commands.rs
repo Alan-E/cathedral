@@ -149,6 +149,8 @@ pub enum UiCommand {
     /// Forget the saved gain for the tuned station and retune, so the
     /// automatic gain search runs again from scratch.
     RerunAutoGain,
+    /// Show / hide RDS text on the spectrum status line.
+    SetShowRdsOnSpectrum(bool),
     /// Phase 4 — start an Opus recording locked to the currently
     /// selected program (i.e. `app_state.selected_program`). The
     /// recording target stays on that subchannel even if the user

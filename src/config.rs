@@ -272,6 +272,11 @@ pub struct AppConfig {
     /// manual-start behavior.
     #[serde(default)]
     pub auto_start_on_launch: bool,
+    /// Show RDS text (RadioText, else the station name) on the spectrum
+    /// status line once an analog station has settled. Off keeps the
+    /// plain "Analog FM (HD off)" / "Analog only" wording.
+    #[serde(default = "default_true")]
+    pub show_rds_on_spectrum: bool,
     /// Legacy flag kept only for config migration from the old boolean
     /// surface. The new `analog_fallback_mode` drives runtime behavior.
     #[serde(default, skip_serializing)]
@@ -532,6 +537,7 @@ impl Default for AppConfig {
             analog_fallback_stereo: true,
             analog_fallback_rds_enabled: true,
             auto_start_on_launch: false,
+            show_rds_on_spectrum: true,
             analog_fallback_enabled: false,
         }
     }
