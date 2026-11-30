@@ -121,6 +121,9 @@ pub struct FaceState {
     /// Wheel travel over the volume knob not yet turned into a step.
     vol_scroll_accum: f32,
     knob_dragging: bool,
+    /// Magic eye: smoothed carrier dB above noise (None = radio off).
+    eye_db: Option<f32>,
+    eye_at: Option<Instant>,
     /// Pointer angle (degrees) during a tune-knob drag.
     tune_drag_angle: Option<f32>,
     /// Drag rotation not yet turned into a channel step.
@@ -379,6 +382,7 @@ pub fn show(
         .unwrap_or(false);
 
     draw_cabinet(&painter, &xf);
+    update_eye(ui, state, rs);
     draw_dial(ui, &painter, &xf, state, rs, shown_freq, hd, on_fm, carrier);
     draw_nameplate(ui, &painter, &xf, rs, commands);
 
@@ -401,7 +405,6 @@ pub fn show(
         on_fm,
         commands,
     );
-    draw_signal(&painter, &xf, state, synced);
     draw_presets(ui, &painter, &xf, state, presets, rs, retune_busy, commands);
     draw_tune_knob(ui, &painter, &xf, state, rs, shown_freq);
     draw_seek_knob(ui, &painter, &xf, state, rs);
@@ -666,14 +669,7 @@ fn draw_dial(
         xf.stroke(0.8, GREY_600),
     ));
     painter.text(
-        xf.p(340.0, 202.0),
-        Align2::CENTER_CENTER,
-        "F M",
-        xf.named(SERIF, 18.0),
-        GREY_900,
-    );
-    painter.text(
-        xf.p(340.0, 222.0),
+        xf.p(340.0, 247.0),
         Align2::CENTER_CENTER,
         "MHz",
         xf.named(SERIF, 11.0),
@@ -681,7 +677,7 @@ fn draw_dial(
     );
 
     // Readout window.
-    let win = xf.r(282.0, 244.0, 116.0, 54.0);
+    let win = xf.r(282.0, 256.0, 116.0, 54.0);
     painter.rect_filled(win, xf.cr(6.0), GREY_900);
     painter.rect_stroke(
         win,
@@ -690,7 +686,7 @@ fn draw_dial(
         StrokeKind::Middle,
     );
     painter.text(
-        xf.p(340.0, 265.0),
+        xf.p(340.0, 277.0),
         Align2::CENTER_CENTER,
         format!("{freq:.1}"),
         xf.mono(22.0),
@@ -714,7 +710,7 @@ fn draw_dial(
         (true, _) => sub,
     };
     painter.text(
-        xf.p(340.0, 287.0),
+        xf.p(340.0, 299.0),
         Align2::CENTER_CENTER,
         line,
         xf.font(11.0),
@@ -749,6 +745,8 @@ fn draw_dial(
         RED,
         "Stereo",
     );
+
+    let eye_tip = draw_magic_eye(painter, xf, state, rs, synced);
 
     // Needle with drop shadow, then the hub.
     let a = freq_angle(freq);
@@ -807,6 +805,17 @@ fn draw_dial(
             Sense::click_and_drag(),
         )
         .on_hover_cursor(egui::CursorIcon::Crosshair);
+    // The dial's drag area sits over the magic eye and takes the hover,
+    // so the eye's reading is shown through the dial's response.
+    let over_eye = resp
+        .hover_pos()
+        .map(|p| p.distance(xf.p(EYE.0, EYE.1)) <= xf.len(30.0))
+        .unwrap_or(false);
+    let resp = if over_eye && !resp.dragged() {
+        resp.on_hover_text_at_pointer(eye_tip)
+    } else {
+        resp
+    };
     let pointer_freq = |p: Pos2| {
         let (x, y) = xf.inv(p);
         let mut ang = (HUB.1 - y).atan2(x - HUB.0);
@@ -1023,7 +1032,7 @@ fn draw_power(
     commands: &mut Vec<UiCommand>,
 ) {
     let on = state.is_streaming || busy;
-    let c = xf.p(128.0, 453.0);
+    let c = xf.p(128.0, SRC_ROW_Y);
     let rect = Rect::from_center_size(c, Vec2::splat(xf.len(30.0)));
     let resp = ui
         .interact(rect, ui.id().with("cathedral_power"), Sense::click())
@@ -1087,7 +1096,7 @@ fn draw_hd_lamps(
             GREY_800
         };
         painter.circle(
-            xf.p(x, 453.0),
+            xf.p(x, SRC_ROW_Y),
             xf.len(11.0),
             fill,
             xf.stroke(2.0, CHROME_DARK),
@@ -1100,13 +1109,16 @@ fn draw_hd_lamps(
             GREY_600
         };
         painter.text(
-            xf.p(x + 16.0, 453.0),
+            xf.p(x + 16.0, SRC_ROW_Y),
             Align2::LEFT_CENTER,
             label,
             xf.font(13.0),
             text,
         );
-        let rect = Rect::from_min_max(xf.p(x - 12.0, 440.0), xf.p(x + 52.0, 466.0));
+        let rect = Rect::from_min_max(
+            xf.p(x - 12.0, SRC_ROW_Y - 13.0),
+            xf.p(x + 52.0, SRC_ROW_Y + 13.0),
+        );
         let resp = ui.interact(rect, ui.id().with(("cathedral_src", slot)), Sense::click());
         clickable && {
             let resp = resp
@@ -1155,40 +1167,100 @@ fn draw_hd_lamps(
     }
 }
 
-fn draw_signal(painter: &egui::Painter, xf: &Xf, state: &AppState, synced: bool) {
-    painter.text(
-        xf.p(150.0, 492.0),
-        Align2::LEFT_CENTER,
-        "Signal",
-        xf.font(12.0),
-        GREY_400,
-    );
-    painter.rect_filled(xf.r(200.0, 485.0, 240.0, 14.0), xf.cr(4.0), GREY_800);
-    let mer = if synced { state.mer.max(0.0) } else { 0.0 };
-    if mer > 0.0 {
-        let w = (mer / 20.0).min(1.0) * 240.0;
-        painter.rect_filled(
-            xf.r(200.0, 485.0, w, 14.0),
-            xf.cr(4.0),
-            if mer >= 8.0 { GREEN } else { AMBER },
-        );
+/// Magic eye: carrier strength (dB above the noise floor) at which the
+/// shadow wedge starts to close, and at which it is nearly shut.
+const EYE_OPEN_DB: f32 = 10.0;
+const EYE_SHUT_DB: f32 = 42.0;
+/// Magic eye centre in design units (where the "F M" print used to be).
+const EYE: (f32, f32) = (340.0, 208.0);
+
+/// Update the eye's smoothed carrier reading. A real eye follows the
+/// set's AGC with a short lag; an exponential follow (about 300 ms)
+/// keeps it from flickering with every spectrum frame.
+fn update_eye(ui: &Ui, state: &AppState, rs: &mut FaceState) {
+    let now = Instant::now();
+    let dt = rs
+        .eye_at
+        .map(|t| now.duration_since(t).as_secs_f32())
+        .unwrap_or(0.0)
+        .min(0.5);
+    rs.eye_at = Some(now);
+    if !state.is_streaming {
+        rs.eye_db = None;
+        return;
     }
-    painter.line_segment(
-        [xf.p(296.0, 481.0), xf.p(296.0, 503.0)],
-        xf.stroke(1.5, CHROME),
-    );
-    let txt = if mer > 0.0 {
-        format!("MER {mer:.1}")
-    } else {
-        "\u{2014}".to_string()
-    };
-    painter.text(
-        xf.p(450.0, 492.0),
-        Align2::LEFT_CENTER,
-        txt,
-        xf.font(12.0),
-        CHROME,
-    );
+    let target = carrier_db(state, 0.0)
+        .map(|(peak, floor)| (peak - floor).max(0.0))
+        .unwrap_or(0.0);
+    rs.eye_db = Some(match rs.eye_db {
+        Some(prev) => prev + (target - prev) * (1.0 - (-dt / 0.3).exp()),
+        None => target,
+    });
+    ui.ctx().request_repaint_after(Duration::from_millis(33));
+}
+
+/// Round tuning eye of the 6E5 / EM34 kind set into the dial. Green
+/// fluorescent fan with a dark shadow wedge at the top that narrows as
+/// the carrier gets stronger; the glass goes dark when the radio is off.
+fn draw_magic_eye(
+    painter: &egui::Painter,
+    xf: &Xf,
+    state: &AppState,
+    rs: &FaceState,
+    synced: bool,
+) -> String {
+    let c = xf.p(EYE.0, EYE.1);
+    painter.circle_filled(c, xf.len(30.0), CHROME_DARK);
+    painter.circle_filled(c, xf.len(27.0), CHROME);
+    let glass_r = xf.len(24.0);
+
+    match rs.eye_db {
+        None => {
+            painter.circle_filled(c, glass_r, Color32::from_rgb(0x1F, 0x24, 0x21));
+        }
+        Some(db) => {
+            painter.circle_filled(c, glass_r, Color32::from_rgb(0x0B, 0x1A, 0x12));
+            let s = ((db - EYE_OPEN_DB) / (EYE_SHUT_DB - EYE_OPEN_DB)).clamp(0.0, 1.0);
+            // Half-angle of the shadow wedge: 48 degrees wide open,
+            // 4 degrees when shut, centred straight up.
+            let half = (4.0 + 44.0 * (1.0 - s)).to_radians();
+            let up = -std::f32::consts::FRAC_PI_2;
+            let (a0, a1) = (up + half, up + std::f32::consts::TAU - half);
+            let r = xf.len(22.0);
+            let n = 64;
+            let mut fan = Vec::with_capacity(n + 2);
+            fan.push(c);
+            for i in 0..=n {
+                let a = a0 + (a1 - a0) * i as f32 / n as f32;
+                fan.push(c + vec2(a.cos(), a.sin()) * r);
+            }
+            // Triangle fan from the centre (the shape is not convex).
+            let phosphor = Color32::from_rgb(0x5D, 0xCA, 0xA5);
+            let mut mesh = Mesh::default();
+            for p in &fan {
+                mesh.vertices.push(Vertex {
+                    pos: *p,
+                    uv: egui::epaint::WHITE_UV,
+                    color: phosphor,
+                });
+            }
+            for i in 1..fan.len() as u32 - 1 {
+                mesh.indices.extend_from_slice(&[0, i, i + 1]);
+            }
+            painter.add(Shape::mesh(mesh));
+        }
+    }
+    painter.circle_filled(c, xf.len(8.0), Color32::from_rgb(0x0B, 0x0B, 0x0B));
+
+    match rs.eye_db {
+        None => "Radio off".to_string(),
+        Some(db) if synced => format!(
+            "Signal {:.0} dB above noise \u{00B7} MER {:.1} (HD)",
+            db,
+            state.mer.max(0.0)
+        ),
+        Some(db) => format!("Signal {db:.0} dB above noise \u{00B7} no HD"),
+    }
 }
 
 /// Straight-alpha blend between two opaque colors.
@@ -1366,6 +1438,10 @@ const TUNE_DEG_PER_STEP: f32 = 12.0;
 const SEEK_STALL: Duration = Duration::from_secs(8);
 /// Seek gives up after covering the whole band once.
 const SEEK_MAX_HOPS: u32 = 101_u32.div_ceil(SEEK_LOOKAHEAD);
+
+/// Power button and FM/HD source lamps, centred between the panel top
+/// (425) and the preset keys (517).
+const SRC_ROW_Y: f32 = 471.0;
 
 const TUNE_KNOB: (f32, f32) = (190.0, 633.0);
 const SEEK_KNOB: (f32, f32) = (490.0, 633.0);
