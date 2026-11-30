@@ -29,6 +29,8 @@ and settings. Its original README is kept in
 - HD Radio decoding uses [nrsc5](https://github.com/theori-io/nrsc5), GPL-3.0;
   see [COPYING.GPL-3.0](COPYING.GPL-3.0) and
   [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+- Bundled fonts: Gelasio (SIL Open Font License 1.1) and Yellowtail
+  (Apache License 2.0); see [res/fonts](res/fonts/README.md).
 
 HD Radio is a registered trademark of Xperi Corporation. Cathedral is an
 independent project and is not affiliated with Xperi or with NRSC5 Studio.

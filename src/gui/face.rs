@@ -36,8 +36,7 @@ const SEEK_THRESHOLD_DB: f32 = 20.0;
 
 const SERIF: &str = "cathedral_serif";
 const SERIF_ITALIC: &str = "cathedral_serif_italic";
-/// Jukebox script for the nameplate (Brush Script MT, falling back to
-/// Georgia italic).
+/// Script face for the nameplate (Yellowtail).
 const SCRIPT: &str = "cathedral_script";
 /// Name on the nameplate.
 const NAMEPLATE: &str = "Cathedral";
@@ -60,50 +59,38 @@ const RED: Color32 = Color32::from_rgb(0xE2, 0x4B, 0x4A);
 const NEEDLE: Color32 = Color32::from_rgb(0xD8, 0x5A, 0x30);
 const NEEDLE_EDGE: Color32 = Color32::from_rgb(0x99, 0x3C, 0x1D);
 const GREEN: Color32 = Color32::from_rgb(0x97, 0xC4, 0x59);
-const SCRIPT_RED: Color32 = Color32::from_rgb(0xE2, 0x3A, 0x2C);
-const GOLD: Color32 = Color32::from_rgb(0xF3, 0xC2, 0x4F);
-const GOLD_DARK: Color32 = Color32::from_rgb(0xD9, 0xA4, 0x41);
 
-/// Register the Georgia faces used for the dial print and nameplate.
-/// Falls back to the normal proportional chain when the files are not
-/// present (non-Windows, stripped installs), so the named families always
-/// exist and painting never panics.
+/// Register the bundled faces used for the dial print and nameplate.
+/// Each named family falls back to the normal proportional chain for
+/// glyphs the bundled font lacks.
 pub fn register_fonts(fonts: &mut egui::FontDefinitions) {
     let fallback = fonts
         .families
         .get(&FontFamily::Proportional)
         .cloned()
         .unwrap_or_default();
-    for (family, file) in [(SERIF, "georgia.ttf"), (SERIF_ITALIC, "georgiai.ttf")] {
-        let mut chain = Vec::new();
-        let path = std::path::Path::new("C:\\Windows\\Fonts").join(file);
-        if let Ok(bytes) = std::fs::read(&path) {
-            fonts.font_data.insert(
-                family.to_owned(),
-                std::sync::Arc::new(egui::FontData::from_owned(bytes)),
-            );
-            chain.push(family.to_owned());
-        }
+    let faces: [(&str, &'static [u8]); 3] = [
+        (SERIF, include_bytes!("../../res/fonts/Gelasio-Regular.ttf")),
+        (
+            SERIF_ITALIC,
+            include_bytes!("../../res/fonts/Gelasio-Italic.ttf"),
+        ),
+        (
+            SCRIPT,
+            include_bytes!("../../res/fonts/Yellowtail-Regular.ttf"),
+        ),
+    ];
+    for (family, bytes) in faces {
+        fonts.font_data.insert(
+            family.to_owned(),
+            std::sync::Arc::new(egui::FontData::from_static(bytes)),
+        );
+        let mut chain = vec![family.to_owned()];
         chain.extend(fallback.iter().cloned());
         fonts
             .families
             .insert(FontFamily::Name(family.into()), chain);
     }
-    let mut chain = Vec::new();
-    if let Ok(bytes) = std::fs::read(r"C:\Windows\Fonts\BRUSHSCI.TTF") {
-        fonts.font_data.insert(
-            SCRIPT.to_owned(),
-            std::sync::Arc::new(egui::FontData::from_owned(bytes)),
-        );
-        chain.push(SCRIPT.to_owned());
-    }
-    if fonts.font_data.contains_key(SERIF_ITALIC) {
-        chain.push(SERIF_ITALIC.to_owned());
-    }
-    chain.extend(fallback.iter().cloned());
-    fonts
-        .families
-        .insert(FontFamily::Name(SCRIPT.into()), chain);
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -843,80 +830,99 @@ fn draw_nameplate(
     if resp.clicked() {
         rs.menu_open = !rs.menu_open;
     }
-    let ring = if rs.menu_open || resp.hovered() {
-        CHROME_HI
-    } else {
-        Color32::from_rgb(0xE8, 0xE6, 0xE0)
-    };
-    let oval = |rx: f32, ry: f32, fill: Color32| {
-        painter.add(egui::Shape::ellipse_filled(
-            xf.p(cx, cy),
-            vec2(xf.len(rx), xf.len(ry)),
-            fill,
-        ));
-    };
-    oval(150.0, 32.0, CHROME_DARK);
-    oval(146.0, 29.0, ring);
-    oval(141.0, 25.5, BLACK);
-    painter.add(egui::Shape::ellipse_stroke(
-        xf.p(cx, cy),
-        vec2(xf.len(136.0), xf.len(22.0)),
-        xf.stroke(1.2, GOLD_DARK),
-    ));
+    let lit = rs.menu_open || resp.hovered();
 
-    // Swash: a quadratic sweep under the name, thick in the middle and
-    // tapering to points at both ends.
-    let (p0, p1, p2) = ((236.0, 402.0), (330.0, 414.0), (450.0, 392.0));
-    let n = 40;
-    let pts: Vec<(Pos2, f32)> = (0..=n)
+    // Script name, shrunk to fit the badge width.
+    let font = |size: f32| FontId::new(size, FontFamily::Name(SCRIPT.into()));
+    let mut size = xf.len(52.0).max(8.0);
+    let max_w = xf.len(250.0);
+    let mut galley = painter.layout_no_wrap(NAMEPLATE.to_owned(), font(size), CHROME);
+    if galley.size().x > max_w {
+        size *= max_w / galley.size().x;
+        galley = painter.layout_no_wrap(NAMEPLATE.to_owned(), font(size), CHROME);
+    }
+    let pos = xf.p(cx, cy - 6.0) - galley.size() / 2.0;
+    let rect = egui::Rect::from_min_size(pos, galley.size());
+
+    // Swash under the name, tapering to points at both ends.
+    let (p0, p1, p2) = ((226.0, 404.0), (330.0, 416.0), (458.0, 394.0));
+    let n = 48;
+    let swash: Vec<(Pos2, f32)> = (0..=n)
         .map(|k| {
             let t = k as f32 / n as f32;
             let u = 1.0 - t;
             let x = u * u * p0.0 + 2.0 * u * t * p1.0 + t * t * p2.0;
             let y = u * u * p0.1 + 2.0 * u * t * p1.1 + t * t * p2.1;
-            let w = 2.6 * (std::f32::consts::PI * t).sin().powf(0.7);
+            let w = 2.4 * (std::f32::consts::PI * t).sin().powf(0.7);
             (xf.p(x, y), xf.len(w))
         })
         .collect();
-    for pair in pts.windows(2) {
-        let (a, wa) = pair[0];
-        let (b, wb) = pair[1];
-        let w = (wa + wb).max(0.3);
-        painter.line_segment([a, b], Stroke::new(w, GOLD));
-        painter.circle_filled(b, wb, GOLD);
-    }
+    let draw_swash = |offset: Vec2, color: Color32| {
+        for pair in swash.windows(2) {
+            let (a, wa) = pair[0];
+            let (b, wb) = pair[1];
+            painter.line_segment(
+                [a + offset, b + offset],
+                Stroke::new((wa + wb).max(0.3), color),
+            );
+            painter.circle_filled(b + offset, wb, color);
+        }
+    };
 
-    // Script name: shrink to fit the oval, gold outline, red fill.
-    let mut size = xf.len(43.0).max(8.0);
-    let max_w = xf.len(200.0);
-    let mut galley = painter.layout_no_wrap(
-        NAMEPLATE.to_owned(),
-        FontId::new(size, FontFamily::Name(SCRIPT.into())),
-        SCRIPT_RED,
+    // Raised chrome: soft drop shadow, dark edge, then a banded
+    // "sky / horizon / ground" chrome gradient clipped into the letters.
+    let shadow = Color32::from_rgba_unmultiplied(0, 0, 0, 170);
+    let edge = Color32::from_rgb(0x3A, 0x39, 0x36);
+    let drop = vec2(xf.len(1.6), xf.len(2.4));
+    draw_swash(drop, shadow);
+    painter.galley_with_override_text_color(pos + drop, galley.clone(), shadow);
+    let o = xf.len(1.0).max(0.7);
+    for (dx, dy) in [(-1.0, 0.0), (1.0, 0.0), (0.0, -1.0), (0.0, 1.0)] {
+        painter.galley_with_override_text_color(pos + vec2(dx * o, dy * o), galley.clone(), edge);
+    }
+    draw_swash(Vec2::ZERO, if lit { CHROME_HI } else { CHROME });
+
+    let stops: [(f32, Color32); 6] = [
+        (0.00, Color32::from_rgb(0xFB, 0xFA, 0xF6)),
+        (0.40, Color32::from_rgb(0xD6, 0xD4, 0xCC)),
+        (0.52, Color32::from_rgb(0x6A, 0x69, 0x64)),
+        (0.60, Color32::from_rgb(0x8E, 0x8C, 0x85)),
+        (0.85, Color32::from_rgb(0xE4, 0xE2, 0xDA)),
+        (1.00, Color32::from_rgb(0xB8, 0xB6, 0xAE)),
+    ];
+    let chrome_at = |t: f32| {
+        let i = stops
+            .iter()
+            .rposition(|(s, _)| *s <= t)
+            .unwrap_or(0)
+            .min(stops.len() - 2);
+        let (s0, c0) = stops[i];
+        let (s1, c1) = stops[i + 1];
+        let c = c0.lerp_to_gamma(c1, ((t - s0) / (s1 - s0)).clamp(0.0, 1.0));
+        if lit {
+            c.lerp_to_gamma(Color32::WHITE, 0.25)
+        } else {
+            c
+        }
+    };
+    // The script's ink sits roughly in the middle 60% of the line box.
+    let (ink_top, ink_bot) = (
+        rect.top() + rect.height() * 0.18,
+        rect.top() + rect.height() * 0.82,
     );
-    if galley.size().x > max_w {
-        size *= max_w / galley.size().x;
-        galley = painter.layout_no_wrap(
-            NAMEPLATE.to_owned(),
-            FontId::new(size, FontFamily::Name(SCRIPT.into())),
-            SCRIPT_RED,
+    let band = 1.0_f32.max(xf.len(1.0));
+    let mut y = rect.top();
+    while y < rect.bottom() {
+        let t = ((y + band * 0.5 - ink_top) / (ink_bot - ink_top)).clamp(0.0, 1.0);
+        let clip = egui::Rect::from_x_y_ranges(
+            (rect.left() - size * 0.3)..=(rect.right() + size * 0.3),
+            y..=(y + band).min(rect.bottom()),
         );
+        painter
+            .with_clip_rect(clip.intersect(painter.clip_rect()))
+            .galley_with_override_text_color(pos, galley.clone(), chrome_at(t));
+        y += band;
     }
-    let pos = xf.p(cx - 2.0, cy - 3.0) - galley.size() / 2.0;
-    let o = xf.len(1.4).max(0.8);
-    for (dx, dy) in [
-        (-1.0, 0.0),
-        (1.0, 0.0),
-        (0.0, -1.0),
-        (0.0, 1.0),
-        (-0.7, -0.7),
-        (0.7, -0.7),
-        (-0.7, 0.7),
-        (0.7, 0.7),
-    ] {
-        painter.galley_with_override_text_color(pos + vec2(dx * o, dy * o), galley.clone(), GOLD);
-    }
-    painter.galley(pos, galley, SCRIPT_RED);
 }
 
 fn draw_menu(ui: &mut Ui, xf: &Xf, rs: &mut FaceState, commands: &mut Vec<UiCommand>) {
