@@ -42,7 +42,7 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 
 use anyhow::{anyhow, Context, Result};
-use crossbeam_channel::{bounded, Receiver, RecvTimeoutError, Sender};
+use crossbeam_channel::{bounded, Receiver, Sender};
 use ogg::writing::{PacketWriteEndInfo, PacketWriter};
 use rubato::{
     Resampler, SincFixedIn, SincInterpolationParameters, SincInterpolationType, WindowFunction,
@@ -83,9 +83,6 @@ const PCM_CHANNEL_DEPTH: usize = 256;
 
 /// Commands the GUI / app layer sends to the recorder thread.
 enum RecorderCmd {
-    /// Push one tick of interleaved s16 stereo PCM into the encoder.
-    /// Sent by the `SpeakerRouter` tap.
-    Pcm(Vec<i16>),
     /// Close the current Ogg stream + file and start a new one at
     /// `path` with the given `tags` written into a fresh OpusTags
     /// packet. Used for the max-minutes rotation cap — the encoder +
@@ -171,12 +168,15 @@ impl RecordingSession {
         // failure surfaces via the join-handle's `Result` rather than
         // blocking the GUI on `RecordingSession::spawn`. The error is
         // logged + propagated to the next `stop()` call.
+        // PCM travels on its own channel straight to the worker, which
+        // drains whatever is still queued before it honors Stop or
+        // Rotate, so the tail of the audio is never lost to a race
+        // between the two channels.
+        let (pcm_tx, pcm_rx) = bounded::<Vec<i16>>(PCM_CHANNEL_DEPTH);
         let output_path_for_thread = output_path.clone();
-        let cmd_rx_for_thread = cmd_rx.clone();
-        let pcm_tx = SenderProxy::new(cmd_tx.clone());
         let join = std::thread::Builder::new()
             .name(format!("opus-rec-hd{}", program + 1))
-            .spawn(move || run_recorder_loop(file, output_path_for_thread, tags, cmd_rx_for_thread))
+            .spawn(move || run_recorder_loop(file, output_path_for_thread, tags, cmd_rx, pcm_rx))
             .context("spawn opus-rec thread")?;
 
         Ok((
@@ -186,7 +186,7 @@ impl RecordingSession {
                 program,
                 output_path,
             },
-            pcm_tx.into_pcm_sender(),
+            pcm_tx,
         ))
     }
 
@@ -251,53 +251,6 @@ impl Drop for RecordingSession {
     }
 }
 
-/// Tiny shim that wraps the `RecorderCmd` sender so the public API
-/// only hands out a `Sender<Vec<i16>>` (the `SpeakerRouter` tap
-/// doesn't need to know about `RecorderCmd::Stop`). Splitting the
-/// channel into "PCM in" + "Stop in" would be cleaner but requires a
-/// second channel + a `select!` in the worker; the proxy is one
-/// extra allocation per push and we get the typed surface for free.
-struct SenderProxy {
-    inner: Sender<RecorderCmd>,
-}
-
-impl SenderProxy {
-    fn new(inner: Sender<RecorderCmd>) -> Self {
-        Self { inner }
-    }
-
-    /// Convert into a typed PCM sender by wrapping each `Vec<i16>` in
-    /// a `RecorderCmd::Pcm`. The router-side push uses `try_send`
-    /// (drop-oldest on full) via a per-call closure.
-    fn into_pcm_sender(self) -> Sender<Vec<i16>> {
-        // We can't directly hand out the inner sender as a
-        // `Sender<Vec<i16>>` (different types). Instead, spawn a
-        // tiny forwarder thread that translates `Vec<i16>` \u2192
-        // `RecorderCmd::Pcm`. Cost is one extra context switch per
-        // tick, which at ~5 ms intervals is negligible compared to
-        // the Opus encode cost downstream.
-        let (tx, rx) = bounded::<Vec<i16>>(PCM_CHANNEL_DEPTH);
-        let inner = self.inner;
-        std::thread::Builder::new()
-            .name("opus-rec-forwarder".to_string())
-            .spawn(move || {
-                while let Ok(buf) = rx.recv() {
-                    // `try_send` not `send`: if the encoder is
-                    // backed up (e.g. blocked on disk flush) we'd
-                    // rather drop this tick than stall the
-                    // `SpeakerRouter`, which also feeds the cpal
-                    // sink. The audio path is sacred.
-                    let _ = inner.try_send(RecorderCmd::Pcm(buf));
-                }
-                // Channel closed \u2014 GUI dropped the public sender.
-                // Signal stop to the encoder so it flushes cleanly.
-                let _ = inner.send(RecorderCmd::Stop);
-            })
-            .expect("spawn opus-rec-forwarder");
-        tx
-    }
-}
-
 /// Outcome of one inner per-file loop iteration. Drives whether the
 /// outer loop opens a fresh file or exits.
 enum NextAction {
@@ -318,6 +271,7 @@ fn run_recorder_loop(
     initial_output_path: PathBuf,
     initial_tags: RecordingTags,
     cmd_rx: Receiver<RecorderCmd>,
+    pcm_rx: Receiver<Vec<i16>>,
 ) -> Result<()> {
     // Deterministic Ogg stream serial so multi-stream concatenation
     // works predictably for tooling that cares. A fixed value is
@@ -402,43 +356,57 @@ fn run_recorder_loop(
         // Inner loop: drain Pcm ticks until Stop or Rotate. Returns
         // the action that broke us out so the outer loop knows
         // whether to open a new file or exit.
+        let mut encode_tick = |samples: &[i16]| -> Result<()> {
+            push_samples(
+                samples,
+                &mut plane_l,
+                &mut plane_r,
+                &mut resampler,
+                &mut out_plane_l,
+                &mut out_plane_r,
+                INPUT_CHUNK,
+                &mut opus_accum,
+            );
+            let frame_samples = OPUS_FRAME_SIZE * CHANNELS;
+            while opus_accum.len() >= frame_samples {
+                let n = encoder
+                    .encode(&opus_accum[..frame_samples], &mut encoded)
+                    .map_err(|e| anyhow!("opus encode failed: {e:?}"))?;
+                granulepos = granulepos.saturating_add(OPUS_FRAME_SIZE as u64);
+                packet_writer.write_packet(
+                    encoded[..n].to_vec(),
+                    serial,
+                    PacketWriteEndInfo::NormalPacket,
+                    granulepos,
+                )?;
+                opus_accum.drain(..frame_samples);
+            }
+            Ok(())
+        };
+
+        // Inner loop: encode PCM ticks until Stop or Rotate. Any PCM
+        // already queued when a command arrives is encoded first so
+        // it lands in the file being closed.
         let action: NextAction = loop {
-            match cmd_rx.recv_timeout(Duration::from_secs(60)) {
-                Ok(RecorderCmd::Pcm(samples)) => {
-                    push_samples(
-                        &samples,
-                        &mut plane_l,
-                        &mut plane_r,
-                        &mut resampler,
-                        &mut out_plane_l,
-                        &mut out_plane_r,
-                        INPUT_CHUNK,
-                        &mut opus_accum,
-                    );
-                    let frame_samples = OPUS_FRAME_SIZE * CHANNELS;
-                    while opus_accum.len() >= frame_samples {
-                        let n = encoder
-                            .encode(&opus_accum[..frame_samples], &mut encoded)
-                            .map_err(|e| anyhow!("opus encode failed: {e:?}"))?;
-                        granulepos = granulepos.saturating_add(OPUS_FRAME_SIZE as u64);
-                        packet_writer.write_packet(
-                            encoded[..n].to_vec(),
-                            serial,
-                            PacketWriteEndInfo::NormalPacket,
-                            granulepos,
-                        )?;
-                        opus_accum.drain(..frame_samples);
+            crossbeam_channel::select! {
+                recv(pcm_rx) -> msg => match msg {
+                    Ok(samples) => encode_tick(&samples)?,
+                    // The tap dropped its sender: flush and exit.
+                    Err(_) => break NextAction::Stop,
+                },
+                recv(cmd_rx) -> msg => {
+                    while let Ok(samples) = pcm_rx.try_recv() {
+                        encode_tick(&samples)?;
                     }
-                }
-                Ok(RecorderCmd::Rotate { path, tags }) => {
-                    break NextAction::Rotate { path, tags };
-                }
-                Ok(RecorderCmd::Stop) => break NextAction::Stop,
-                // No PCM for 60 s \u2014 tap went silent (Stop on the
-                // upstream nrsc5 dropped the channel). Flush and
-                // exit.
-                Err(RecvTimeoutError::Timeout) => break NextAction::Stop,
-                Err(RecvTimeoutError::Disconnected) => break NextAction::Stop,
+                    match msg {
+                        Ok(RecorderCmd::Rotate { path, tags }) => {
+                            break NextAction::Rotate { path, tags };
+                        }
+                        Ok(RecorderCmd::Stop) | Err(_) => break NextAction::Stop,
+                    }
+                },
+                // No PCM for 60 s: the tap went silent. Flush and exit.
+                default(Duration::from_secs(60)) => break NextAction::Stop,
             }
         };
 
@@ -692,9 +660,8 @@ mod tests {
             }
             pcm_tx.send(buf).expect("send pcm");
         }
-        // Drop the public sender so the forwarder closes the
-        // internal channel \u2192 worker receives Stop via the
-        // forwarder's drop-handler path.
+        // Drop the sender, then stop straight away: the worker must
+        // still encode every queued tick before closing the file.
         drop(pcm_tx);
 
         session.stop().expect("stop");

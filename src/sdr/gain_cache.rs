@@ -222,6 +222,16 @@ impl GainCache {
         self.entries.clear();
     }
 
+    /// Drop every entry for one dial frequency (any driver, antenna or
+    /// PPM). Keys store whole Hz from an f32 MHz value, so match within
+    /// 50 kHz. Returns how many were dropped. Caller persists.
+    pub fn forget_freq(&mut self, freq_hz: u32) -> usize {
+        let before = self.entries.len();
+        self.entries
+            .retain(|k, _| k.freq_hz.abs_diff(freq_hz) >= 50_000);
+        before - self.entries.len()
+    }
+
     /// Number of (fresh and stale) entries currently in memory.
     pub fn len(&self) -> usize {
         self.entries.len()

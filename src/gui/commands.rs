@@ -146,6 +146,9 @@ pub enum UiCommand {
     /// the menu entry text itself already calls out the consequence
     /// ("…" suffix per the agent-UI convention).
     ClearGainCache,
+    /// Forget the saved gain for the tuned station and retune, so the
+    /// automatic gain search runs again from scratch.
+    RerunAutoGain,
     /// Phase 4 — start an Opus recording locked to the currently
     /// selected program (i.e. `app_state.selected_program`). The
     /// recording target stays on that subchannel even if the user

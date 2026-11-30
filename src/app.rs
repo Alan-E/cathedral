@@ -621,12 +621,16 @@ impl eframe::App for Nrsc5App {
         let commands = {
             let mut cmds = Vec::new();
             let busy = self.retune_task.is_some();
+            let gain_table = crate::sdr::profile::lookup(&self.config.sdr.driver)
+                .map(|p| p.agc_tenths_table)
+                .unwrap_or(&[]);
             crate::gui::face::show(
                 ui,
                 &mut self.app_state,
                 &self.config.presets,
                 &mut self.face,
                 busy,
+                gain_table,
                 &mut cmds,
             );
             cmds
@@ -2871,6 +2875,16 @@ impl Nrsc5App {
                 //   4. LOT-derived call sign (heuristic from filenames)
                 //   5. bare "HDn" label
                 let idx = self.app_state.selected_program as usize;
+                // Same rule the face uses for the FM lamp: analog when FM
+                // is forced, or when Automatic has fallen back for lack
+                // of an HD lock.
+                let synced = self.app_state.available_programs()[0];
+                let analog = self.app_state.analog_fallback_mode
+                    == crate::config::AnalogFallbackMode::AnalogOnly
+                    || (self.app_state.is_streaming
+                        && !synced
+                        && self.app_state.analog_fallback_mode
+                            == crate::config::AnalogFallbackMode::Automatic);
                 let short = self
                     .app_state
                     .station_info
@@ -2879,7 +2893,14 @@ impl Nrsc5App {
                     .and_then(|s| s.as_ref())
                     .map(|p| p.short_name.clone())
                     .unwrap_or_default();
-                let name = if !short.is_empty() {
+                let name = if analog {
+                    self.app_state
+                        .station_info
+                        .call_sign
+                        .clone()
+                        .filter(|c| !c.is_empty())
+                        .unwrap_or_else(|| "FM".to_string())
+                } else if !short.is_empty() {
                     short
                 } else if !self.app_state.active_program().artist.is_empty() {
                     self.app_state.active_program().artist.clone()
@@ -2893,7 +2914,12 @@ impl Nrsc5App {
                 let preset = crate::config::Preset {
                     name,
                     frequency_mhz: snap_fm_tune_mhz(self.app_state.frequency_mhz),
-                    program: self.app_state.selected_program,
+                    program: if analog {
+                        0
+                    } else {
+                        self.app_state.selected_program
+                    },
+                    analog,
                 };
                 // Extend the vec if needed.
                 while self.config.presets.len() <= slot {
@@ -2926,8 +2952,27 @@ impl Nrsc5App {
                     let tuned = snap_fm_tune_mhz(preset.frequency_mhz);
                     self.app_state.frequency_mhz = tuned;
                     self.app_state.selected_program = preset.program;
+                    let band = if preset.analog {
+                        "FM".to_string()
+                    } else {
+                        format!("HD{}", preset.program + 1)
+                    };
                     self.app_state.nrsc5_status =
-                        format!("preset {}: {:.1} HD{}", slot + 1, tuned, preset.program + 1);
+                        format!("preset {}: {:.1} {}", slot + 1, tuned, band);
+                    // An FM preset forces analog; an HD preset leaves
+                    // forced analog so the HD program can play.
+                    let mode = self.app_state.analog_fallback_mode;
+                    if preset.analog && mode != crate::config::AnalogFallbackMode::AnalogOnly {
+                        self.handle_command(UiCommand::SetAnalogFallbackMode(
+                            crate::config::AnalogFallbackMode::AnalogOnly,
+                        ));
+                    } else if !preset.analog
+                        && mode == crate::config::AnalogFallbackMode::AnalogOnly
+                    {
+                        self.handle_command(UiCommand::SetAnalogFallbackMode(
+                            crate::config::AnalogFallbackMode::Automatic,
+                        ));
+                    }
                     // If streaming, retune to the new station.
                     if self.app_state.is_streaming {
                         self.handle_command(UiCommand::TuneMhz(tuned));
@@ -3014,6 +3059,22 @@ impl Nrsc5App {
                 self.config.gain_mode = mode;
                 self.app_state.gain_mode = mode;
                 save_config(&self.config);
+                // The gain mode is fixed when the stream starts, so
+                // restart it to apply the change now.
+                if self.app_state.is_streaming {
+                    self.handle_command(UiCommand::Stop);
+                    self.handle_command(UiCommand::Start);
+                }
+            }
+            UiCommand::RerunAutoGain => {
+                let mhz = self.app_state.frequency_mhz;
+                if let Some(nrsc5) = self.nrsc5.as_ref() {
+                    nrsc5.forget_gain_at(mhz);
+                }
+                if self.app_state.is_streaming {
+                    self.handle_command(UiCommand::TuneMhz(mhz));
+                }
+                self.app_state.nrsc5_status = format!("re-running auto gain on {mhz:.1}");
             }
             UiCommand::SetAgcAmpTargetDbfs(target) => {
                 // Clamp at the boundary so a hand-edited config can't
@@ -3466,8 +3527,6 @@ impl Nrsc5App {
         let active_args = self.config.sdr.display_connection_string();
         let active_driver = self.config.sdr.driver.clone();
         let current_ppm = self.config.sdr.freq_correction_ppm;
-        let show_hd5_hd8 = self.app_state.show_hd5_hd8;
-        let collage_secondary_click_fallback = self.app_state.collage_secondary_click_fallback;
         let transport = self.config.sdr.transport;
         let is_streaming = self.app_state.is_streaming;
         let config_remote_host = self.config.sdr.remote_host.clone().unwrap_or_default();
@@ -3514,27 +3573,19 @@ impl Nrsc5App {
             ),
         };
 
-        // Bound the window: a max of 80% of the screen prevents it from
-        // running off the bottom on small displays (the prior version
-        // hit a feedback loop where the right-pane ScrollArea kept
-        // claiming more height each frame). The user can still resize
-        // smaller down to (560 \u{00D7} 380).
-        let screen = ctx.screen_rect();
-        let max_w = (screen.width() * 0.95).max(560.0);
-        let max_h = (screen.height() * 0.85).max(380.0);
-
-        egui::Window::new(egui::RichText::new("\u{2699}  Settings").size(18.0))
-            .open(&mut open)
-            .collapsible(false)
-            .resizable(true)
-            .default_width(720.0)
-            .default_height(540.0)
-            .min_width(560.0)
-            .min_height(380.0)
-            .max_width(max_w)
-            .max_height(max_h)
-            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
-            .show(ctx, |ui| {
+        // Settings open in their own OS window so they can be moved
+        // beside the radio face and the effect of each change watched.
+        let builder = egui::ViewportBuilder::default()
+            .with_title("Cathedral Settings")
+            .with_inner_size([720.0, 540.0])
+            .with_min_inner_size([560.0, 380.0]);
+        ctx.show_viewport_immediate(
+            egui::ViewportId::from_hash_of("cathedral_settings"),
+            builder,
+            |ui, _class| {
+                if ui.ctx().input(|i| i.viewport().close_requested()) {
+                    open = false;
+                }
                 // Use proper egui panel hierarchy so the window stays
                 // resizable. Mixing horizontal layouts with min_height
                 // constraints (the previous approach) caused vertical
@@ -3664,19 +3715,15 @@ impl Nrsc5App {
                                 );
                             }
                             SettingsTab::Display => {
-                                self.render_settings_display_tab(
-                                    ui,
-                                    commands,
-                                    show_hd5_hd8,
-                                    collage_secondary_click_fallback,
-                                );
+                                self.render_settings_display_tab(ui, commands);
                             }
                             SettingsTab::Recording => {
                                 self.render_settings_recording_tab(ui, commands);
                             }
                         });
                 });
-            });
+            },
+        );
 
         if !open {
             // User dismissed via the "X" on the window title bar.
@@ -3977,7 +4024,7 @@ impl Nrsc5App {
                 egui::RichText::new(
                     "AGC is active \u{2014} sliders may be overridden on the \
                      next tune or AGC settle cycle. Switch to Manual gain \
-                     mode in the Tuner panel to pin a value.",
+                     mode (right-click the Tune knob) to pin a value.",
                 )
                 .small()
                 .color(egui::Color32::from_rgb(220, 160, 80)),
@@ -4190,15 +4237,8 @@ impl Nrsc5App {
             });
     }
 
-    /// Display tab: UI preferences that aren't tied to the SDR — HD5\u{2013}HD8
-    /// row visibility and the auto-decode-every-subchannel toggle.
-    fn render_settings_display_tab(
-        &mut self,
-        ui: &mut egui::Ui,
-        commands: &mut Vec<UiCommand>,
-        show_hd5_hd8: bool,
-        collage_secondary_click_fallback: bool,
-    ) {
+    /// Display tab: UI preferences that aren't tied to the SDR.
+    fn render_settings_display_tab(&mut self, ui: &mut egui::Ui, commands: &mut Vec<UiCommand>) {
         ui.heading("Startup");
         ui.add_space(4.0);
 
@@ -4214,115 +4254,6 @@ impl Nrsc5App {
         );
         if auto_start_resp.changed() {
             commands.push(UiCommand::SetAutoStartOnLaunch(auto_start));
-        }
-
-        ui.add_space(12.0);
-        ui.heading("Program selector");
-        ui.add_space(4.0);
-
-        let mut show_hd5_hd8 = show_hd5_hd8;
-        let resp = ui.checkbox(
-            &mut show_hd5_hd8,
-            "Show HD5\u{2013}HD8 row in program selector",
-        );
-        ui.label(
-            egui::RichText::new(
-                "Most stations only advertise HD1\u{2013}HD4. Enable this \
-                 when tuning to an MP11-partition broadcaster with up to 8 \
-                 audio subchannels.",
-            )
-            .small()
-            .color(egui::Color32::from_gray(140)),
-        );
-        if resp.changed() {
-            commands.push(UiCommand::SetShowHd5Hd8(show_hd5_hd8));
-        }
-
-        ui.add_space(14.0);
-        ui.separator();
-        ui.add_space(6.0);
-        ui.heading("Presets");
-        ui.add_space(4.0);
-
-        // Plain numeric field. DragValue accepts typed input (click to
-        // type, scroll/drag to nudge), and the `range` plus a final
-        // clamp on the commit path keep the value sane regardless of
-        // how the user gets it there.
-        let mut slot_count = self.app_state.preset_slot_count.clamp(1, 48) as i32;
-        ui.horizontal(|ui| {
-            ui.label("Preset slots on Tuner panel:");
-            let resp = ui.add(
-                egui::DragValue::new(&mut slot_count)
-                    .range(1..=48)
-                    .speed(0.1),
-            );
-            if (resp.drag_stopped() || resp.lost_focus() || resp.changed())
-                && (slot_count as u32) != self.app_state.preset_slot_count
-            {
-                commands.push(UiCommand::SetPresetSlotCount(slot_count.clamp(1, 48) as u32));
-            }
-        });
-        ui.label(
-            egui::RichText::new(
-                "Default 6, range 1\u{2013}48. The Tuner panel wraps preset \
-                 buttons across multiple rows as needed \u{2014} cranking \
-                 this past ~12 will noticeably grow the dock.",
-            )
-            .small()
-            .color(egui::Color32::from_gray(140)),
-        );
-
-        ui.add_space(14.0);
-        ui.separator();
-        ui.add_space(6.0);
-        ui.heading("Collage");
-        ui.add_space(4.0);
-
-        let blocked_count = self.app_state.art_blocklist_count;
-        let status_label = if blocked_count == 0 {
-            "No images are currently blocked.".to_string()
-        } else {
-            format!(
-                "{blocked_count} image{} permanently blocked from the collage.",
-                if blocked_count == 1 { "" } else { "s" }
-            )
-        };
-        ui.label(
-            egui::RichText::new(status_label)
-                .small()
-                .color(egui::Color32::from_gray(140)),
-        );
-        ui.add_space(4.0);
-        let clear_resp = ui
-            .add_enabled(
-                blocked_count > 0,
-                egui::Button::new("\u{1F5D1} Clear Block List"),
-            )
-            .on_hover_text(
-                "Allow all previously-blocked images to appear in the \
-                 collage again on next arrival.",
-            );
-        if clear_resp.clicked() {
-            commands.push(UiCommand::ClearArtBlocklist);
-        }
-
-        ui.add_space(8.0);
-        let mut fallback = collage_secondary_click_fallback;
-        let fallback_resp = ui.checkbox(
-            &mut fallback,
-            "Linux: block immediately on right-click if menu fails",
-        );
-        ui.label(
-            egui::RichText::new(
-                "Keeps right-click blocking usable on some Ubuntu/Linux \
-                 desktop setups where context-menu popups on image tiles \
-                 can be suppressed. No effect on non-Linux builds.",
-            )
-            .small()
-            .color(egui::Color32::from_gray(140)),
-        );
-        if fallback_resp.changed() {
-            commands.push(UiCommand::SetCollageSecondaryClickFallback(fallback));
         }
     }
 

@@ -13,7 +13,7 @@ use egui::{
     Shape, Stroke, StrokeKind, TextureOptions, Ui, Vec2,
 };
 
-use crate::config::{AnalogFallbackMode, Preset};
+use crate::config::{AnalogFallbackMode, GainMode, Preset};
 use crate::dsp::{FFT_SIZE, WATERFALL_ROWS};
 use crate::gui::commands::UiCommand;
 use crate::gui::images::{fit_map_size, sync_image_texture, turbo_colormap};
@@ -105,6 +105,8 @@ struct Seek {
     hops: u32,
     /// Spectrum generation at which the current position became valid.
     armed_gen: Option<u64>,
+    /// When the last hop was issued (watchdog for a stalled source).
+    last_hop: Instant,
 }
 
 /// View-local state that lives on `App` between frames.
@@ -116,7 +118,19 @@ pub struct FaceState {
     menu_open: bool,
     map_tab: u8,
     scroll_accum: f32,
+    /// Wheel travel over the volume knob not yet turned into a step.
+    vol_scroll_accum: f32,
     knob_dragging: bool,
+    /// Pointer angle (degrees) during a tune-knob drag.
+    tune_drag_angle: Option<f32>,
+    /// Drag rotation not yet turned into a channel step.
+    tune_drag_accum: f32,
+    /// Wheel travel over the tune knob not yet turned into a step.
+    tune_scroll_accum: f32,
+    /// Gain panel (right-click on the tune knob) is open.
+    gain_open: bool,
+    /// Why the last seek ended, shown briefly in the status line.
+    seek_note: Option<(String, Instant)>,
     /// When the radio last settled on a frequency (retune finished).
     settled_at: Option<Instant>,
     was_busy: bool,
@@ -293,6 +307,7 @@ pub fn show(
     presets: &[Preset],
     rs: &mut FaceState,
     retune_busy: bool,
+    gain_table: &[i32],
     commands: &mut Vec<UiCommand>,
 ) {
     if let Some(tap) = state.spectrum_tap.clone() {
@@ -388,7 +403,8 @@ pub fn show(
     );
     draw_signal(&painter, &xf, state, synced);
     draw_presets(ui, &painter, &xf, state, presets, rs, retune_busy, commands);
-    draw_tune_buttons(ui, &painter, &xf, state, rs, shown_freq);
+    draw_tune_knob(ui, &painter, &xf, state, rs, shown_freq);
+    draw_seek_knob(ui, &painter, &xf, state, rs);
     draw_knob(ui, &painter, &xf, state, rs, commands);
 
     let locked_view = hd && !tuning_activity;
@@ -401,6 +417,7 @@ pub fn show(
     }
 
     draw_menu(ui, &xf, rs, commands);
+    draw_gain_panel(ui, &xf, state, rs, gain_table, commands);
 
     if state.is_streaming || tuning_activity {
         ui.ctx().request_repaint_after(Duration::from_millis(33));
@@ -415,6 +432,11 @@ fn status_line(
     carrier: bool,
     shown: f32,
 ) -> String {
+    if let Some((note, at)) = &rs.seek_note {
+        if at.elapsed() < Duration::from_secs(4) && rs.seek.is_none() {
+            return note.clone();
+        }
+    }
     if let Some(seek) = rs.seek {
         return format!(
             "Seeking {}  {:.1}",
@@ -454,7 +476,20 @@ fn status_line(
 /// channel with a carrier well above the floor; if none, hop further.
 fn run_seek(state: &AppState, rs: &mut FaceState, busy: bool, commands: &mut Vec<UiCommand>) {
     let Some(mut seek) = rs.seek else { return };
-    if busy || !state.is_streaming || rs.pending.is_some() {
+    if !state.is_streaming && !busy {
+        rs.seek = None;
+        rs.seek_note = Some(("Seek stopped: radio is off".to_string(), Instant::now()));
+        return;
+    }
+    if seek.last_hop.elapsed() > SEEK_STALL {
+        rs.seek = None;
+        rs.seek_note = Some((
+            "Seek stopped: no signal from the radio".to_string(),
+            Instant::now(),
+        ));
+        return;
+    }
+    if busy || rs.pending.is_some() {
         return;
     }
     let snap = &state.spectrum_snapshot;
@@ -488,10 +523,12 @@ fn run_seek(state: &AppState, rs: &mut FaceState, busy: bool, commands: &mut Vec
         }
     }
     seek.hops += 1;
-    if seek.hops > 40 {
+    if seek.hops > SEEK_MAX_HOPS {
         rs.seek = None;
+        rs.seek_note = Some(("Seek: no stations found".to_string(), Instant::now()));
         return;
     }
+    seek.last_hop = Instant::now();
     let next = step(state.frequency_mhz, seek.dir * 0.2 * SEEK_LOOKAHEAD as f32);
     seek.armed_gen = None;
     rs.seek = Some(seek);
@@ -1167,9 +1204,12 @@ fn tuned_preset(state: &AppState, presets: &[Preset]) -> Option<usize> {
     let on_freq = |p: &Preset| {
         p.frequency_mhz > 1.0 && (snap(p.frequency_mhz) - state.frequency_mhz).abs() < 0.05
     };
+    let analog = state.analog_fallback_mode == AnalogFallbackMode::AnalogOnly;
     let six = presets.iter().take(6).enumerate();
     six.clone()
-        .find(|(_, p)| on_freq(p) && p.program == state.selected_program)
+        .find(|(_, p)| {
+            on_freq(p) && p.analog == analog && (analog || p.program == state.selected_program)
+        })
         .or_else(|| six.clone().find(|(_, p)| on_freq(p)))
         .map(|(i, _)| i)
 }
@@ -1284,7 +1324,11 @@ fn draw_presets(
                 painter.text(
                     xf.p(x + w / 2.0, y + 45.0 + d),
                     Align2::CENTER_CENTER,
-                    format!("HD{}", p.program + 1),
+                    if p.analog {
+                        "FM".to_string()
+                    } else {
+                        format!("HD{}", p.program + 1)
+                    },
                     xf.font(10.0),
                     if on { AMBER_DARK } else { CHROME_DARK },
                 );
@@ -1315,7 +1359,61 @@ fn draw_presets(
     }
 }
 
-fn draw_tune_buttons(
+/// Channel steps per drag of this many degrees on the tune knob.
+const TUNE_DEG_PER_STEP: f32 = 12.0;
+/// Seek gives up when no hop has happened for this long (radio stopped,
+/// source stalled, retune never finished).
+const SEEK_STALL: Duration = Duration::from_secs(8);
+/// Seek gives up after covering the whole band once.
+const SEEK_MAX_HOPS: u32 = 101_u32.div_ceil(SEEK_LOOKAHEAD);
+
+const TUNE_KNOB: (f32, f32) = (190.0, 633.0);
+const SEEK_KNOB: (f32, f32) = (490.0, 633.0);
+
+/// Queue a one-channel move from wherever the dial is headed.
+fn nudge(state: &AppState, rs: &mut FaceState, dir: f32) {
+    let base = match rs.pending {
+        Some((PendingTune::Freq(f), _)) => f,
+        _ => state.frequency_mhz,
+    };
+    rs.queue(PendingTune::Freq(step(base, 0.2 * dir)));
+}
+
+/// Chrome knob body with a pointer line at `angle` (radians, 0 = up).
+fn knob_body(painter: &egui::Painter, xf: &Xf, c: Pos2, angle: f32, lit: bool) {
+    painter.circle_filled(c, xf.len(34.0), CHROME_DARK);
+    let face = if lit { CHROME_HI } else { CHROME };
+    painter.circle(c, xf.len(28.0), face, xf.stroke(2.0, GREY_600));
+    let dir = vec2(angle.sin(), -angle.cos());
+    painter.line_segment(
+        [c + dir * xf.len(8.0), c + dir * xf.len(24.0)],
+        Stroke::new(xf.len(4.0), BLACK),
+    );
+}
+
+/// Small arrow marks either side of a knob: clicking that side moves
+/// that way.
+fn side_marks(painter: &egui::Painter, xf: &Xf, c: Pos2, left_on: bool, right_on: bool) {
+    for (dx, glyph, on) in [(-46.0, "\u{25C0}", left_on), (46.0, "\u{25B6}", right_on)] {
+        painter.text(
+            c + vec2(xf.len(dx), 0.0),
+            Align2::CENTER_CENTER,
+            glyph,
+            xf.font(11.0),
+            if on { AMBER } else { GREY_400 },
+        );
+    }
+}
+
+/// Hit area for a side knob: the knob plus its arrow marks.
+fn side_knob_rect(xf: &Xf, at: (f32, f32)) -> Rect {
+    Rect::from_center_size(xf.p(at.0, at.1), vec2(xf.len(110.0), xf.len(70.0)))
+}
+
+/// Tuning knob: turn it (drag around) or scroll for one channel per
+/// notch, click the left or right side for one channel down or up.
+/// Right-click opens the gain panel.
+fn draw_tune_knob(
     ui: &mut Ui,
     painter: &egui::Painter,
     xf: &Xf,
@@ -1323,56 +1421,243 @@ fn draw_tune_buttons(
     rs: &mut FaceState,
     shown: f32,
 ) {
-    for (label, dir, seek, x) in [
-        ("\u{25C0} Seek", -1.0_f32, true, 115.0),
-        ("\u{25C0} Tune", -1.0, false, 200.0),
-        ("Tune \u{25B6}", 1.0, false, 395.0),
-        ("Seek \u{25B6}", 1.0, true, 480.0),
-    ] {
-        let rect = xf.r(x, 619.0, 80.0, 28.0);
-        let resp = ui
-            .interact(
-                rect,
-                ui.id().with(("cathedral_tune", x as i32)),
-                Sense::click(),
-            )
-            .on_hover_cursor(egui::CursorIcon::PointingHand);
-        let active = seek && rs.seek.map(|s| s.dir == dir).unwrap_or(false);
-        let face = if resp.is_pointer_button_down_on() || active {
-            CHROME_HI
-        } else {
-            CHROME
-        };
-        painter.rect_filled(rect, xf.cr(14.0), face);
-        painter.rect_stroke(
-            rect,
-            xf.cr(14.0),
-            xf.stroke(2.0, CHROME_DARK),
-            StrokeKind::Middle,
+    let c = xf.p(TUNE_KNOB.0, TUNE_KNOB.1);
+    let resp = ui
+        .interact(
+            side_knob_rect(xf, TUNE_KNOB),
+            ui.id().with("cathedral_tune_knob"),
+            Sense::click_and_drag(),
+        )
+        .on_hover_cursor(egui::CursorIcon::Grab)
+        .on_hover_text(
+            "Turn or scroll to tune. Click a side to step one channel. \
+             Right-click for gain.",
         );
-        painter.text(
-            rect.center(),
-            Align2::CENTER_CENTER,
-            label,
-            xf.font(13.0),
-            GREY_900,
-        );
-        if resp.clicked() {
-            if seek {
-                if active {
-                    rs.seek = None;
-                } else if state.is_streaming {
-                    rs.pending = None;
-                    rs.seek = Some(Seek {
-                        dir,
-                        hops: 0,
-                        armed_gen: None,
-                    });
+
+    if resp.drag_started() {
+        rs.tune_drag_angle = None;
+        rs.tune_drag_accum = 0.0;
+    }
+    if resp.dragged() {
+        if let Some(p) = resp.interact_pointer_pos() {
+            let d = p - c;
+            let ang = d.x.atan2(-d.y).to_degrees();
+            if let Some(prev) = rs.tune_drag_angle {
+                let mut delta = ang - prev;
+                if delta > 180.0 {
+                    delta -= 360.0;
+                } else if delta < -180.0 {
+                    delta += 360.0;
                 }
-            } else {
-                rs.queue(PendingTune::Freq(step(shown, 0.2 * dir)));
+                rs.tune_drag_accum += delta;
+                while rs.tune_drag_accum.abs() >= TUNE_DEG_PER_STEP {
+                    let dir = rs.tune_drag_accum.signum();
+                    rs.tune_drag_accum -= dir * TUNE_DEG_PER_STEP;
+                    nudge(state, rs, dir);
+                }
             }
+            rs.tune_drag_angle = Some(ang);
         }
+    }
+    if resp.drag_stopped() {
+        rs.tune_drag_angle = None;
+    }
+    if resp.clicked() {
+        if let Some(p) = resp.interact_pointer_pos() {
+            nudge(state, rs, if p.x < c.x { -1.0 } else { 1.0 });
+        }
+    }
+    if resp.hovered() {
+        rs.tune_scroll_accum += ui.input(|i| i.smooth_scroll_delta.y);
+        let notch = 40.0;
+        while rs.tune_scroll_accum.abs() >= notch {
+            let dir = rs.tune_scroll_accum.signum();
+            rs.tune_scroll_accum -= dir * notch;
+            nudge(state, rs, dir);
+        }
+    } else {
+        rs.tune_scroll_accum = 0.0;
+    }
+    if resp.secondary_clicked() {
+        rs.gain_open = !rs.gain_open;
+        rs.menu_open = false;
+    }
+
+    // The pointer turns with the dial: one notch of rotation per channel.
+    let channel = ((shown - BAND_LO) / 0.2).round();
+    let angle = (channel * TUNE_DEG_PER_STEP).to_radians();
+    knob_body(painter, xf, c, angle, rs.gain_open);
+    side_marks(painter, xf, c, false, false);
+    painter.text(
+        xf.p(TUNE_KNOB.0, 681.0),
+        Align2::CENTER_CENTER,
+        "Tune",
+        xf.font(11.0),
+        GREY_400,
+    );
+}
+
+/// Seek knob: click the right side to seek up the dial, the left side
+/// to seek down. Click again while seeking to stop.
+fn draw_seek_knob(
+    ui: &mut Ui,
+    painter: &egui::Painter,
+    xf: &Xf,
+    state: &AppState,
+    rs: &mut FaceState,
+) {
+    let c = xf.p(SEEK_KNOB.0, SEEK_KNOB.1);
+    let resp = ui
+        .interact(
+            side_knob_rect(xf, SEEK_KNOB),
+            ui.id().with("cathedral_seek_knob"),
+            Sense::click(),
+        )
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text(if rs.seek.is_some() {
+            "Click to stop seeking."
+        } else {
+            "Click the right side to seek up, the left side to seek down."
+        });
+    if resp.clicked() {
+        if rs.seek.is_some() {
+            rs.seek = None;
+        } else if state.is_streaming {
+            if let Some(p) = resp.interact_pointer_pos() {
+                rs.pending = None;
+                rs.seek_note = None;
+                rs.seek = Some(Seek {
+                    dir: if p.x < c.x { -1.0 } else { 1.0 },
+                    hops: 0,
+                    armed_gen: None,
+                    last_hop: Instant::now(),
+                });
+            }
+        } else {
+            rs.seek_note = Some(("Radio is off".to_string(), Instant::now()));
+        }
+    }
+    let dir = rs.seek.map(|s| s.dir).unwrap_or(0.0);
+    let seeking = rs.seek.is_some();
+    knob_body(painter, xf, c, (60.0 * dir).to_radians(), seeking);
+    side_marks(painter, xf, c, dir < 0.0, dir > 0.0);
+    painter.text(
+        xf.p(SEEK_KNOB.0, 681.0),
+        Align2::CENTER_CENTER,
+        if seeking { "Seeking" } else { "Seek" },
+        xf.font(11.0),
+        if seeking { AMBER } else { GREY_400 },
+    );
+}
+
+/// Gain panel opened by right-clicking the tune knob.
+fn draw_gain_panel(
+    ui: &mut Ui,
+    xf: &Xf,
+    state: &mut AppState,
+    rs: &mut FaceState,
+    gain_table: &[i32],
+    commands: &mut Vec<UiCommand>,
+) {
+    if !rs.gain_open {
+        return;
+    }
+    let ctx = ui.ctx().clone();
+    let pos = xf.p(TUNE_KNOB.0 - 55.0, 430.0);
+    let area = egui::Area::new(egui::Id::new("cathedral_gain"))
+        .order(egui::Order::Foreground)
+        .fixed_pos(pos)
+        .show(&ctx, |ui| {
+            egui::Frame::popup(ui.style()).show(ui, |ui| {
+                ui.set_width(xf.len(250.0).max(230.0));
+                ui.label(egui::RichText::new("Gain").size(16.0).strong());
+                let now = match (&state.agc_snapshot, state.gain_mode) {
+                    (Some(s), _) => format!(
+                        "Auto: {} at {:.1} dB",
+                        match s.status {
+                            crate::dsp::AgcStatus::Probing => "searching",
+                            crate::dsp::AgcStatus::Settled => "settled",
+                            crate::dsp::AgcStatus::Bailed => "best found",
+                        },
+                        s.current_tenths as f32 / 10.0
+                    ),
+                    (None, GainMode::Manual) if state.is_streaming => {
+                        format!("Manual at {:.1} dB", state.manual_gain_tenths as f32 / 10.0)
+                    }
+                    (None, _) if state.is_streaming => format!("{:.1} dB", state.agc_db),
+                    _ => "Radio is off".to_string(),
+                };
+                ui.label(egui::RichText::new(now).color(GREY_400));
+                ui.add_space(6.0);
+
+                let mut mode = state.gain_mode;
+                ui.horizontal(|ui| {
+                    ui.radio_value(&mut mode, GainMode::Auto, "Auto");
+                    ui.radio_value(&mut mode, GainMode::Manual, "Manual");
+                });
+                if mode != state.gain_mode {
+                    commands.push(UiCommand::SetGainMode(mode));
+                }
+                ui.label(
+                    egui::RichText::new("Changing the mode restarts the radio.")
+                        .small()
+                        .color(GREY_400),
+                );
+                ui.add_space(6.0);
+
+                if state.gain_mode == GainMode::Manual {
+                    if gain_table.is_empty() {
+                        let mut db = state.manual_gain_tenths as f32 / 10.0;
+                        let r = ui.add(egui::Slider::new(&mut db, 0.0..=50.0).suffix(" dB"));
+                        if r.changed() {
+                            commands
+                                .push(UiCommand::SetManualGainTenths((db * 10.0).round() as i32));
+                        }
+                    } else {
+                        let last = gain_table.len() - 1;
+                        let mut idx = gain_table
+                            .iter()
+                            .enumerate()
+                            .min_by_key(|(_, t)| (**t - state.manual_gain_tenths).abs())
+                            .map(|(i, _)| i)
+                            .unwrap_or(0);
+                        let r = ui.add(egui::Slider::new(&mut idx, 0..=last).custom_formatter(
+                            |v, _| {
+                                let i = (v.round().max(0.0) as usize).min(last);
+                                format!("{:.1} dB", gain_table[i] as f32 / 10.0)
+                            },
+                        ));
+                        if r.changed() {
+                            commands.push(UiCommand::SetManualGainTenths(gain_table[idx]));
+                        }
+                    }
+                } else if state.gain_mode == GainMode::Auto {
+                    let r = ui
+                        .add_enabled(state.is_streaming, egui::Button::new("Re-run auto gain"))
+                        .on_hover_text("Forget the saved gain for this station and search again.");
+                    if r.clicked() {
+                        commands.push(UiCommand::RerunAutoGain);
+                    }
+                }
+                ui.add_space(4.0);
+                ui.separator();
+                if ui.button("More gain settings\u{2026}").clicked() {
+                    state.settings_tab = crate::gui::state::SettingsTab::Gain;
+                    commands.push(UiCommand::ShowSdrSettings);
+                    rs.gain_open = false;
+                }
+            });
+        });
+    let knob = side_knob_rect(xf, TUNE_KNOB);
+    let clicked_outside = ctx.input(|i| {
+        i.pointer.any_pressed()
+            && i.pointer
+                .interact_pos()
+                .map(|p| !area.response.rect.contains(p) && !knob.contains(p))
+                .unwrap_or(false)
+    });
+    if clicked_outside || ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+        rs.gain_open = false;
     }
 }
 
@@ -1407,10 +1692,20 @@ fn draw_knob(
         rs.knob_dragging = false;
     }
     if resp.hovered() {
-        let dy = ui.input(|i| i.smooth_scroll_delta.y);
-        if dy != 0.0 {
-            vol = (vol + dy / 40.0 * 0.05).clamp(0.0, 1.0);
+        // One wheel notch (40 points) = one volume step (1 of 100).
+        rs.vol_scroll_accum += ui.input(|i| i.smooth_scroll_delta.y);
+        let notch = 40.0;
+        let mut steps = 0.0;
+        while rs.vol_scroll_accum.abs() >= notch {
+            let dir = rs.vol_scroll_accum.signum();
+            rs.vol_scroll_accum -= dir * notch;
+            steps += dir;
         }
+        if steps != 0.0 {
+            vol = (((vol * 100.0).round() + steps) / 100.0).clamp(0.0, 1.0);
+        }
+    } else {
+        rs.vol_scroll_accum = 0.0;
     }
     if (vol - state.volume).abs() > 0.001 {
         commands.push(UiCommand::SetVolume(vol));

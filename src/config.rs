@@ -120,6 +120,10 @@ pub struct Preset {
     pub name: String,
     pub frequency_mhz: f32,
     pub program: u32,
+    /// Saved while the radio was playing analog FM. Recalling it
+    /// switches to FM (Analog Only) instead of an HD program.
+    #[serde(default)]
+    pub analog: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

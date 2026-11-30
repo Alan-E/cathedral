@@ -927,6 +927,18 @@ impl Nrsc5Process {
     /// cache is already cleared and the next save will overwrite the
     /// stale file. Returns the number of entries that were dropped so
     /// the UI can show a confirmation snackbar.
+    pub fn forget_gain_at(&self, frequency_mhz: f32) -> usize {
+        let mut dropped = 0;
+        if let Ok(mut cache) = self.gain_cache.lock() {
+            dropped = cache.forget_freq((frequency_mhz * 1_000_000.0) as u32);
+            if let Some(path) = crate::paths::gain_cache_path() {
+                cache.save(&path);
+            }
+        }
+        dropped
+    }
+
+    /// See [`Self::forget_gain_at`] for the single-station variant.
     pub fn clear_gain_cache(&self) -> usize {
         let mut dropped = 0;
         if let Ok(mut cache) = self.gain_cache.lock() {
