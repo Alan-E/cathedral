@@ -1,6 +1,7 @@
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs;
+use std::path::{Path, PathBuf};
 
 /// Which I/Q transport feeds the in-process piped pipeline. Persisted
 /// in `[sdr]` so the SDR Settings modal can route Start through the
@@ -460,8 +461,10 @@ impl SdrConfigSection {
     }
 }
 
+/// 5 on the volume knob. Used for a new install and whenever the
+/// settings can't be read, so a lost config never starts at full blast.
 fn default_volume() -> f32 {
-    1.0
+    0.05
 }
 
 fn default_collage_max_tiles() -> u32 {
@@ -515,7 +518,7 @@ impl Default for AppConfig {
             rtl_tcp_host: "127.0.0.1".to_string(),
             rtl_tcp_port: 1234,
             presets: Vec::new(),
-            volume: 1.0,
+            volume: default_volume(),
             muted: false,
             collage_max_tiles: 64,
             gain_mode: GainMode::Auto,
@@ -544,13 +547,10 @@ impl Default for AppConfig {
 }
 
 pub fn load_config() -> AppConfig {
-    // Prefer the current path.
+    // Prefer the current path, then the last good copy beside it.
     if let Some(path) = crate::paths::config_path() {
-        if let Ok(raw) = fs::read_to_string(&path) {
-            if let Ok(mut cfg) = toml::from_str::<AppConfig>(&raw) {
-                sanitize(&mut cfg);
-                return cfg;
-            }
+        if let Some(cfg) = load_config_from(&path) {
+            return cfg;
         }
     }
     // Fall back to the legacy location so upgrades preserve presets, etc.
@@ -644,34 +644,132 @@ fn migrate_legacy_sdr(cfg: &mut AppConfig) {
     }
 }
 
+fn sibling(path: &Path, suffix: &str) -> PathBuf {
+    let mut name = path.file_name().unwrap_or_default().to_os_string();
+    name.push(suffix);
+    path.with_file_name(name)
+}
+
+fn parse_config(path: &Path) -> Option<AppConfig> {
+    let raw = fs::read_to_string(path).ok()?;
+    let mut cfg = toml::from_str::<AppConfig>(&raw).ok()?;
+    sanitize(&mut cfg);
+    Some(cfg)
+}
+
+/// Load `path`, falling back to its `.bak` (the previous good save).
+///
+/// A file that exists but can't be read or parsed (for example cut off
+/// by a power loss) is renamed to `.unreadable` rather than left in
+/// place, so the next save can't rotate it over the good backup.
+fn load_config_from(path: &Path) -> Option<AppConfig> {
+    if let Some(cfg) = parse_config(path) {
+        return Some(cfg);
+    }
+    if path.exists() {
+        let aside = sibling(path, ".unreadable");
+        eprintln!(
+            "[config] {} could not be read; moved to {} and trying the backup",
+            path.display(),
+            aside.display()
+        );
+        let _ = fs::rename(path, &aside);
+    }
+    parse_config(&sibling(path, ".bak"))
+}
+
 pub fn save_config(cfg: &AppConfig) {
     let Some(path) = crate::paths::config_path() else {
         return;
     };
-
-    let Some(parent) = path.parent() else {
-        return;
-    };
-
-    if fs::create_dir_all(parent).is_err() {
-        return;
+    if let Err(e) = save_config_to(&path, cfg) {
+        eprintln!("[config] failed to save {}: {e}", path.display());
     }
+}
 
-    let raw = match toml::to_string_pretty(cfg) {
-        Ok(raw) => raw,
-        Err(e) => {
-            eprintln!("[config] failed to serialize config, not saving: {e}");
-            return;
-        }
-    };
+/// Crash-safe save: write a temp file and flush it to disk, keep the
+/// current file as `.bak`, then move the temp file into place. A crash
+/// at any point leaves either the old file, the new one, or the backup,
+/// never a half-written config.
+fn save_config_to(path: &Path, cfg: &AppConfig) -> std::io::Result<()> {
+    use std::io::Write;
 
-    let _ = fs::write(path, raw);
+    let raw = toml::to_string_pretty(cfg).map_err(std::io::Error::other)?;
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let tmp = sibling(path, ".tmp");
+    {
+        let mut f = fs::File::create(&tmp)?;
+        f.write_all(raw.as_bytes())?;
+        f.sync_all()?;
+    }
+    if path.exists() {
+        fs::rename(path, sibling(path, ".bak"))?;
+    }
+    fs::rename(&tmp, path)
 }
 
 #[cfg(test)]
 mod tests {
     #![allow(clippy::field_reassign_with_default)] // test fixtures build configs field-by-field for readability
     use super::*;
+
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "cathedral-cfg-test-{name}-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir.join("config.toml")
+    }
+
+    #[test]
+    fn default_volume_is_five() {
+        assert_eq!(AppConfig::default().volume, 0.05);
+        let cfg: AppConfig = toml::from_str("frequency_mhz = 99.5\nselected_program = 0\ndark_mode = true\npresets = []\n").unwrap();
+        assert_eq!(cfg.volume, 0.05);
+    }
+
+    #[test]
+    fn save_keeps_previous_copy_as_backup() {
+        let path = scratch("backup");
+        let mut a = AppConfig::default();
+        a.frequency_mhz = 104.9;
+        save_config_to(&path, &a).unwrap();
+        let mut b = a.clone();
+        b.frequency_mhz = 107.9;
+        save_config_to(&path, &b).unwrap();
+        assert_eq!(parse_config(&path).unwrap().frequency_mhz, 107.9);
+        assert_eq!(parse_config(&sibling(&path, ".bak")).unwrap().frequency_mhz, 104.9);
+        assert!(!sibling(&path, ".tmp").exists());
+    }
+
+    #[test]
+    fn unreadable_config_falls_back_to_backup_and_is_set_aside() {
+        let path = scratch("corrupt");
+        let mut good = AppConfig::default();
+        good.presets.push(Preset {
+            name: "104.9 FM".into(),
+            frequency_mhz: 104.9,
+            program: 0,
+            analog: true,
+        });
+        save_config_to(&path, &good).unwrap();
+        save_config_to(&path, &good).unwrap();
+        // What a power loss mid-write can leave behind.
+        fs::write(&path, [0u8; 64]).unwrap();
+
+        let loaded = load_config_from(&path).expect("backup should load");
+        assert_eq!(loaded.presets.len(), 1);
+        assert!(sibling(&path, ".unreadable").exists());
+        assert!(!path.exists());
+
+        // The next save must not rotate the corrupt file over the backup.
+        save_config_to(&path, &loaded).unwrap();
+        assert_eq!(parse_config(&sibling(&path, ".bak")).unwrap().presets.len(), 1);
+    }
 
     #[test]
     fn legacy_use_rtl_tcp_migrates_to_transport() {
