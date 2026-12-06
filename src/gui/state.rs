@@ -178,6 +178,8 @@ pub struct AppState {
     pub show_hd5_hd8: bool,
     /// Mirrors `AppConfig::show_rds_on_spectrum`.
     pub show_rds_on_spectrum: bool,
+    /// Mirrors `AppConfig::wood_panel`.
+    pub wood_panel: bool,
     /// Number of preset slots the Tuner panel renders. Range 1..=48
     /// clamped at apply time. Mirror of `AppConfig::preset_slot_count`
     /// so the dock doesn't take a borrow on config every frame.

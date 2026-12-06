@@ -59,6 +59,13 @@ const RED: Color32 = Color32::from_rgb(0xE2, 0x4B, 0x4A);
 const NEEDLE: Color32 = Color32::from_rgb(0xD8, 0x5A, 0x30);
 const NEEDLE_EDGE: Color32 = Color32::from_rgb(0x99, 0x3C, 0x1D);
 const GREEN: Color32 = Color32::from_rgb(0x97, 0xC4, 0x59);
+/// Unlit lamp labels on the wood panel: a muted cream that reads on
+/// walnut where the plain panel's dark grey would disappear.
+const WOOD_LABEL: Color32 = Color32::from_rgb(0xC9, 0xBC, 0xA4);
+
+/// Walnut veneer for the control panel: Poly Haven "American Walnut
+/// Veneer" (CC0), tinted with the varnish shine and edge shading baked in.
+const WALNUT_PANEL_JPG: &[u8] = include_bytes!("../../res/wood/walnut-panel.jpg");
 
 /// Register the bundled faces used for the dial print and nameplate.
 /// Each named family falls back to the normal proportional chain for
@@ -140,6 +147,8 @@ pub struct FaceState {
     /// Preset key whose lamp is lit (matches the tuned station) and
     /// when it lit, for the warm-up animation.
     lit_preset: Option<(usize, Instant)>,
+    /// Walnut panel texture, decoded on first use.
+    wood_tex: Option<egui::TextureHandle>,
 }
 
 impl FaceState {
@@ -387,7 +396,7 @@ pub fn show(
     draw_nameplate(ui, &painter, &xf, rs, commands);
 
     // Lower control panel (design y offset +65 relative to the mockup group).
-    painter.rect_filled(xf.r(95.0, 425.0, 490.0, 265.0), xf.cr(10.0), GREY_900);
+    draw_panel_bg(ui, &painter, &xf, state, rs);
     painter.rect_stroke(
         xf.r(95.0, 425.0, 490.0, 265.0),
         xf.cr(10.0),
@@ -425,6 +434,36 @@ pub fn show(
     if state.is_streaming || tuning_activity {
         ui.ctx().request_repaint_after(Duration::from_millis(33));
     }
+}
+
+/// Control panel background: walnut veneer when the setting is on,
+/// else the plain dark panel. Falls back to the plain panel if the
+/// image can't be decoded.
+fn draw_panel_bg(ui: &Ui, painter: &egui::Painter, xf: &Xf, state: &AppState, rs: &mut FaceState) {
+    let rect = xf.r(95.0, 425.0, 490.0, 265.0);
+    if state.wood_panel {
+        if rs.wood_tex.is_none() {
+            rs.wood_tex = image::load_from_memory(WALNUT_PANEL_JPG).ok().map(|img| {
+                let rgba = img.to_rgba8();
+                let size = [rgba.width() as usize, rgba.height() as usize];
+                ui.ctx().load_texture(
+                    "cathedral_walnut_panel",
+                    egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw()),
+                    egui::TextureOptions::LINEAR,
+                )
+            });
+        }
+        if let Some(tex) = &rs.wood_tex {
+            painter.add(
+                egui::epaint::RectShape::filled(rect, xf.cr(10.0), Color32::WHITE).with_texture(
+                    tex.id(),
+                    Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                ),
+            );
+            return;
+        }
+    }
+    painter.rect_filled(rect, xf.cr(10.0), GREY_900);
 }
 
 fn status_line(
@@ -1129,6 +1168,8 @@ fn draw_hd_lamps(
             AMBER_LIGHT
         } else if lit {
             CHROME
+        } else if state.wood_panel {
+            WOOD_LABEL
         } else {
             GREY_600
         };

@@ -385,6 +385,7 @@ impl Nrsc5App {
                 agc_amp_target_dbfs_override: config.agc_amp_target_dbfs_override,
                 show_hd5_hd8: config.show_hd5_hd8,
                 show_rds_on_spectrum: config.show_rds_on_spectrum,
+                wood_panel: config.wood_panel,
                 preset_slot_count: config.preset_slot_count.clamp(1, 48),
                 recording_mode: config.recording_mode,
                 // Default to "present" + "probe available" so the no-SDR
@@ -3060,6 +3061,11 @@ impl Nrsc5App {
                 self.app_state.show_rds_on_spectrum = enabled;
                 save_config(&self.config);
             }
+            UiCommand::SetWoodPanel(enabled) => {
+                self.config.wood_panel = enabled;
+                self.app_state.wood_panel = enabled;
+                save_config(&self.config);
+            }
             UiCommand::SetGainMode(mode) => {
                 if self.config.gain_mode == mode {
                     self.app_state.gain_mode = mode;
@@ -4283,6 +4289,23 @@ impl Nrsc5App {
         );
         if rds_resp.changed() {
             commands.push(UiCommand::SetShowRdsOnSpectrum(show_rds));
+        }
+
+        ui.add_space(12.0);
+        ui.heading("Cabinet");
+        ui.add_space(4.0);
+        let mut wood = self.config.wood_panel;
+        let wood_resp = ui.checkbox(&mut wood, "Wood grain panel");
+        ui.label(
+            egui::RichText::new(
+                "Walnut wood grain behind the lamps, presets and knobs. \
+                 Off shows the plain dark panel.",
+            )
+            .small()
+            .color(egui::Color32::from_gray(140)),
+        );
+        if wood_resp.changed() {
+            commands.push(UiCommand::SetWoodPanel(wood));
         }
     }
 

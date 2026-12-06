@@ -278,6 +278,10 @@ pub struct AppConfig {
     /// plain "Analog FM (HD off)" / "Analog only" wording.
     #[serde(default = "default_true")]
     pub show_rds_on_spectrum: bool,
+    /// Walnut wood grain behind the lamps, presets and knobs. Off keeps
+    /// the plain dark panel.
+    #[serde(default = "default_true")]
+    pub wood_panel: bool,
     /// Legacy flag kept only for config migration from the old boolean
     /// surface. The new `analog_fallback_mode` drives runtime behavior.
     #[serde(default, skip_serializing)]
@@ -541,6 +545,7 @@ impl Default for AppConfig {
             analog_fallback_rds_enabled: true,
             auto_start_on_launch: false,
             show_rds_on_spectrum: true,
+            wood_panel: true,
             analog_fallback_enabled: false,
         }
     }

@@ -203,3 +203,11 @@ Embedded in the executable at build time; license texts are in
 |---|---|---|
 | Gelasio | Eben Sorkin / The Gelasio Project Authors | SIL Open Font License 1.1 |
 | Yellowtail | Astigmatic | Apache License 2.0 |
+
+---
+
+## Bundled images
+
+| Image | Source | License |
+|---|---|---|
+| Walnut control-panel texture (`res/wood/walnut-panel.jpg`) | [American Walnut Veneer](https://polyhaven.com/a/american_walnut_veneer) by Jenelle van Heerden, Poly Haven | CC0 1.0 (public domain) |
