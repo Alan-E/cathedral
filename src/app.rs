@@ -4406,15 +4406,21 @@ impl Nrsc5App {
                         egui::RichText::new(format!("Version {}", env!("CARGO_PKG_VERSION")))
                             .monospace(),
                     );
+                    ui.add_space(4.0);
+                    ui.hyperlink_to(
+                        egui::RichText::new("Created by Alan-E").strong(),
+                        "https://github.com/Alan-E/cathedral",
+                    );
                 });
                 ui.add_space(8.0);
                 ui.separator();
                 ui.add_space(8.0);
 
                 ui.label(
-                    "A vintage cathedral-style HD Radio and FM receiver, \
-                     based on NRSC5 Studio and built on the open-source \
-                     nrsc5 demodulator and the SoapySDR backend.",
+                    "A vintage cathedral-style HD Radio and FM receiver \
+                     designed and built by Alan-E, based on NRSC5 Studio \
+                     and the open-source nrsc5 demodulator and SoapySDR \
+                     backend.",
                 );
                 ui.add_space(8.0);
 
