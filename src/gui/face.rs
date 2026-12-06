@@ -1964,15 +1964,15 @@ fn draw_maps(
     rs: &mut FaceState,
 ) {
     pane(painter, xf, xf.r(345.0, 705.0, 240.0, 265.0));
-    for (i, name) in ["Weather", "Traffic"].iter().enumerate() {
-        let rect = xf.r(357.0 + 110.0 * i as f32, 717.0, 104.0, 26.0);
+    for (i, name) in ["Weather", "Traffic", "Spectrum"].iter().enumerate() {
+        let rect = xf.r(357.0 + 73.0 * i as f32, 717.0, 69.0, 26.0);
         let selected = rs.map_tab == i as u8;
         painter.rect_filled(rect, xf.cr(13.0), if selected { CHROME } else { GREY_800 });
         painter.text(
             rect.center(),
             Align2::CENTER_CENTER,
             *name,
-            xf.font(12.0),
+            xf.font(10.5),
             if selected { GREY_900 } else { GREY_400 },
         );
         let resp = ui
@@ -1981,6 +1981,19 @@ fn draw_maps(
         if resp.clicked() {
             rs.map_tab = i as u8;
         }
+    }
+    if rs.map_tab == 2 {
+        // Live spectrum over the waterfall. No RDS / status line here:
+        // the pane is too narrow and Now Playing already shows the song.
+        draw_spectrum_waterfall(
+            ui,
+            painter,
+            xf,
+            state,
+            xf.r(355.0, 751.0, 220.0, 74.0),
+            xf.r(355.0, 829.0, 220.0, 132.0),
+        );
+        return;
     }
     let area = xf.r(355.0, 751.0, 220.0, 210.0);
     let (texture, stamp) = if rs.map_tab == 0 {
@@ -2067,6 +2080,39 @@ fn draw_spectrum(
     pane(painter, xf, xf.r(95.0, 705.0, 490.0, 265.0));
     let spec_rect = xf.r(105.0, 715.0, 470.0, 105.0);
     let wf_rect = xf.r(105.0, 825.0, 470.0, 137.0);
+    draw_spectrum_waterfall(ui, painter, xf, state, spec_rect, wf_rect);
+    let p = painter.with_clip_rect(spec_rect);
+    let galley = p.layout_no_wrap(status.to_owned(), xf.font(13.0), AMBER_LIGHT);
+    let origin = spec_rect.left_top() + vec2(xf.len(8.0), xf.len(6.0));
+    let room = spec_rect.width() - xf.len(16.0);
+    if galley.size().x <= room {
+        p.galley(origin, galley, AMBER_LIGHT);
+    } else {
+        // Marquee: scroll left at 30 points a second with a gap, so long
+        // RDS RadioText stays readable inside the pane.
+        let clip = Rect::from_min_size(origin, vec2(room, galley.size().y));
+        let cp = p.with_clip_rect(clip.intersect(p.clip_rect()));
+        let gap = xf.len(40.0);
+        let span = galley.size().x + gap;
+        let t = ui.input(|i| i.time) as f32;
+        let x = -((t * xf.len(30.0)) % span);
+        cp.galley(origin + vec2(x, 0.0), galley.clone(), AMBER_LIGHT);
+        cp.galley(origin + vec2(x + span, 0.0), galley, AMBER_LIGHT);
+        ui.ctx().request_repaint_after(Duration::from_millis(33));
+    }
+}
+
+/// Spectrum trace over a scrolling waterfall, with the channel raster and
+/// the tuned-frequency marker. Used full width on analog stations and in
+/// the Spectrum tab of the HD view.
+fn draw_spectrum_waterfall(
+    ui: &mut Ui,
+    painter: &egui::Painter,
+    xf: &Xf,
+    state: &mut AppState,
+    spec_rect: Rect,
+    wf_rect: Rect,
+) {
     painter.rect_filled(spec_rect, xf.cr(3.0), GREY_900);
     painter.rect_filled(wf_rect, xf.cr(3.0), Color32::from_rgb(4, 5, 10));
     let p = painter.with_clip_rect(spec_rect);
@@ -2211,24 +2257,6 @@ fn draw_spectrum(
             xf.font(13.0),
             GREY_400,
         );
-    }
-    let galley = p.layout_no_wrap(status.to_owned(), xf.font(13.0), AMBER_LIGHT);
-    let origin = spec_rect.left_top() + vec2(xf.len(8.0), xf.len(6.0));
-    let room = spec_rect.width() - xf.len(16.0);
-    if galley.size().x <= room {
-        p.galley(origin, galley, AMBER_LIGHT);
-    } else {
-        // Marquee: scroll left at 30 points a second with a gap, so long
-        // RDS RadioText stays readable inside the pane.
-        let clip = Rect::from_min_size(origin, vec2(room, galley.size().y));
-        let cp = p.with_clip_rect(clip.intersect(p.clip_rect()));
-        let gap = xf.len(40.0);
-        let span = galley.size().x + gap;
-        let t = ui.input(|i| i.time) as f32;
-        let x = -((t * xf.len(30.0)) % span);
-        cp.galley(origin + vec2(x, 0.0), galley.clone(), AMBER_LIGHT);
-        cp.galley(origin + vec2(x + span, 0.0), galley, AMBER_LIGHT);
-        ui.ctx().request_repaint_after(Duration::from_millis(33));
     }
 }
 
