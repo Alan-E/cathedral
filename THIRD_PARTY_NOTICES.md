@@ -211,3 +211,4 @@ Embedded in the executable at build time; license texts are in
 | Image | Source | License |
 |---|---|---|
 | Walnut control-panel texture (`res/wood/walnut-panel.jpg`) | [American Walnut Veneer](https://polyhaven.com/a/american_walnut_veneer) by Jenelle van Heerden, Poly Haven | CC0 1.0 (public domain) |
+| Walnut cabinet texture (`res/wood/walnut-cabinet.jpg`) | [American Walnut Veneer](https://polyhaven.com/a/american_walnut_veneer) by Jenelle van Heerden, Poly Haven | CC0 1.0 (public domain) |

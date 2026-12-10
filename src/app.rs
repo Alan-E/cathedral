@@ -386,6 +386,7 @@ impl Nrsc5App {
                 show_hd5_hd8: config.show_hd5_hd8,
                 show_rds_on_spectrum: config.show_rds_on_spectrum,
                 wood_panel: config.wood_panel,
+                wood_cabinet: config.wood_cabinet,
                 preset_slot_count: config.preset_slot_count.clamp(1, 48),
                 recording_mode: config.recording_mode,
                 // Default to "present" + "probe available" so the no-SDR
@@ -3066,6 +3067,11 @@ impl Nrsc5App {
                 self.app_state.wood_panel = enabled;
                 save_config(&self.config);
             }
+            UiCommand::SetWoodCabinet(enabled) => {
+                self.config.wood_cabinet = enabled;
+                self.app_state.wood_cabinet = enabled;
+                save_config(&self.config);
+            }
             UiCommand::SetGainMode(mode) => {
                 if self.config.gain_mode == mode {
                     self.app_state.gain_mode = mode;
@@ -4306,6 +4312,20 @@ impl Nrsc5App {
         );
         if wood_resp.changed() {
             commands.push(UiCommand::SetWoodPanel(wood));
+        }
+        ui.add_space(6.0);
+        let mut cabinet = self.config.wood_cabinet;
+        let cabinet_resp = ui.checkbox(&mut cabinet, "Wood grain cabinet");
+        ui.label(
+            egui::RichText::new(
+                "Walnut wood front, like a vintage cathedral radio. \
+                 Off shows the black cabinet with speaker cloth.",
+            )
+            .small()
+            .color(egui::Color32::from_gray(140)),
+        );
+        if cabinet_resp.changed() {
+            commands.push(UiCommand::SetWoodCabinet(cabinet));
         }
     }
 

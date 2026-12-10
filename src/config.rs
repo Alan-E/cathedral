@@ -282,6 +282,10 @@ pub struct AppConfig {
     /// the plain dark panel.
     #[serde(default = "default_true")]
     pub wood_panel: bool,
+    /// All-walnut cabinet front. Off keeps the black cabinet with the
+    /// grey speaker cloth.
+    #[serde(default = "default_true")]
+    pub wood_cabinet: bool,
     /// Legacy flag kept only for config migration from the old boolean
     /// surface. The new `analog_fallback_mode` drives runtime behavior.
     #[serde(default, skip_serializing)]
@@ -546,6 +550,7 @@ impl Default for AppConfig {
             auto_start_on_launch: false,
             show_rds_on_spectrum: true,
             wood_panel: true,
+            wood_cabinet: true,
             analog_fallback_enabled: false,
         }
     }

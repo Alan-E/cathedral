@@ -153,6 +153,8 @@ pub enum UiCommand {
     SetShowRdsOnSpectrum(bool),
     /// Walnut wood grain on the control panel on / off.
     SetWoodPanel(bool),
+    /// All-walnut cabinet front on / off.
+    SetWoodCabinet(bool),
     /// Phase 4 — start an Opus recording locked to the currently
     /// selected program (i.e. `app_state.selected_program`). The
     /// recording target stays on that subchannel even if the user

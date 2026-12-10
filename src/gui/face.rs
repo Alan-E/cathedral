@@ -66,6 +66,9 @@ const WOOD_LABEL: Color32 = Color32::from_rgb(0xC9, 0xBC, 0xA4);
 /// Walnut veneer for the control panel: Poly Haven "American Walnut
 /// Veneer" (CC0), tinted with the varnish shine and edge shading baked in.
 const WALNUT_PANEL_JPG: &[u8] = include_bytes!("../../res/wood/walnut-panel.jpg");
+/// Walnut cabinet front: vertical grain with a darkened, rounded rim,
+/// covering the cabinet arch's bounding box (design 50,40 580x950).
+const WALNUT_CABINET_JPG: &[u8] = include_bytes!("../../res/wood/walnut-cabinet.jpg");
 
 /// Register the bundled faces used for the dial print and nameplate.
 /// Each named family falls back to the normal proportional chain for
@@ -149,6 +152,8 @@ pub struct FaceState {
     lit_preset: Option<(usize, Instant)>,
     /// Walnut panel texture, decoded on first use.
     wood_tex: Option<egui::TextureHandle>,
+    /// Walnut cabinet texture, decoded on first use.
+    cabinet_tex: Option<egui::TextureHandle>,
 }
 
 impl FaceState {
@@ -390,7 +395,7 @@ pub fn show(
         .map(|(p, floor)| p - floor > SEEK_THRESHOLD_DB)
         .unwrap_or(false);
 
-    draw_cabinet(&painter, &xf);
+    draw_cabinet(ui, &painter, &xf, state, rs);
     update_eye(ui, state, rs);
     draw_dial(ui, &painter, &xf, state, rs, shown_freq, hd, on_fm, carrier);
     draw_nameplate(ui, &painter, &xf, rs, commands);
@@ -443,15 +448,7 @@ fn draw_panel_bg(ui: &Ui, painter: &egui::Painter, xf: &Xf, state: &AppState, rs
     let rect = xf.r(95.0, 425.0, 490.0, 265.0);
     if state.wood_panel {
         if rs.wood_tex.is_none() {
-            rs.wood_tex = image::load_from_memory(WALNUT_PANEL_JPG).ok().map(|img| {
-                let rgba = img.to_rgba8();
-                let size = [rgba.width() as usize, rgba.height() as usize];
-                ui.ctx().load_texture(
-                    "cathedral_walnut_panel",
-                    egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw()),
-                    egui::TextureOptions::LINEAR,
-                )
-            });
+            rs.wood_tex = load_jpg_texture(ui, WALNUT_PANEL_JPG, "cathedral_walnut_panel");
         }
         if let Some(tex) = &rs.wood_tex {
             painter.add(
@@ -464,6 +461,19 @@ fn draw_panel_bg(ui: &Ui, painter: &egui::Painter, xf: &Xf, state: &AppState, rs
         }
     }
     painter.rect_filled(rect, xf.cr(10.0), GREY_900);
+}
+
+/// Decode an embedded JPEG into a texture. None if it can't be decoded.
+fn load_jpg_texture(ui: &Ui, bytes: &[u8], name: &str) -> Option<egui::TextureHandle> {
+    image::load_from_memory(bytes).ok().map(|img| {
+        let rgba = img.to_rgba8();
+        let size = [rgba.width() as usize, rgba.height() as usize];
+        ui.ctx().load_texture(
+            name,
+            egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw()),
+            egui::TextureOptions::LINEAR,
+        )
+    })
 }
 
 fn status_line(
@@ -586,12 +596,55 @@ fn snap_f(f: f32) -> f32 {
     snap(f)
 }
 
-fn draw_cabinet(painter: &egui::Painter, xf: &Xf) {
-    painter.add(Shape::convex_polygon(
-        arch(xf, 290.0, 990.0),
-        BLACK,
-        xf.stroke(1.5, GREY_600),
-    ));
+fn draw_cabinet(ui: &Ui, painter: &egui::Painter, xf: &Xf, state: &AppState, rs: &mut FaceState) {
+    let outer = arch(xf, 290.0, 990.0);
+    if state.wood_cabinet && rs.cabinet_tex.is_none() {
+        rs.cabinet_tex = load_jpg_texture(ui, WALNUT_CABINET_JPG, "cathedral_walnut_cabinet");
+    }
+    match (&rs.cabinet_tex, state.wood_cabinet) {
+        (Some(tex), true) => {
+            // Texture spans the arch's bounding box; fan from the centroid
+            // (the arch is convex).
+            let bounds = xf.r(50.0, 40.0, 580.0, 950.0);
+            let uv = |p: Pos2| {
+                pos2(
+                    (p.x - bounds.left()) / bounds.width(),
+                    (p.y - bounds.top()) / bounds.height(),
+                )
+            };
+            let n = outer.len();
+            let c = (outer.iter().fold(Vec2::ZERO, |acc, p| acc + p.to_vec2()) / n as f32).to_pos2();
+            let mut mesh = Mesh::with_texture(tex.id());
+            mesh.vertices.push(Vertex {
+                pos: c,
+                uv: uv(c),
+                color: Color32::WHITE,
+            });
+            for p in &outer {
+                mesh.vertices.push(Vertex {
+                    pos: *p,
+                    uv: uv(*p),
+                    color: Color32::WHITE,
+                });
+            }
+            for i in 0..n as u32 {
+                mesh.add_triangle(0, 1 + i, 1 + (i + 1) % n as u32);
+            }
+            painter.add(Shape::mesh(mesh));
+            let mut rim = outer.clone();
+            rim.push(rim[0]);
+            painter.add(Shape::line(rim, xf.stroke(1.5, Color32::from_rgb(0x1E, 0x12, 0x0A))));
+            // All-wood front like a vintage cathedral set: no speaker
+            // cloth, just the chrome trim line where the cloth would end.
+            let mut trim = arch(xf, 265.0, 975.0);
+            trim.push(trim[0]);
+            painter.add(Shape::line(trim, xf.stroke(2.0, CHROME_DARK)));
+            return;
+        }
+        _ => {
+            painter.add(Shape::convex_polygon(outer, BLACK, xf.stroke(1.5, GREY_600)));
+        }
+    }
     let inner = arch(xf, 265.0, 975.0);
     painter.add(Shape::convex_polygon(inner.clone(), GREY_800, Stroke::NONE));
 
