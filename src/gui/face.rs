@@ -377,7 +377,14 @@ pub fn show(
         })
         .unwrap_or(state.frequency_mhz);
 
-    let available = state.available_programs();
+    // Powered: playing, or on the way up. While off, the last station's
+    // signal state is stale, so nothing reads as lit.
+    let powered = state.is_streaming || retune_busy;
+    let available = if powered {
+        state.available_programs()
+    } else {
+        [false; 8]
+    };
     let synced = available[0];
     // Analog Only keeps the speakers on FM even while HD locks, so the
     // face treats the station as analog (no HD lamps, spectrum stays up).
@@ -385,15 +392,17 @@ pub fn show(
     let hd = synced && !analog_only;
     // What the speakers are actually playing: analog FM when it's forced,
     // or when Automatic has fallen back because there's no HD lock.
-    let on_fm = analog_only
-        || (state.is_streaming
-            && !synced
-            && state.analog_fallback_mode == AnalogFallbackMode::Automatic);
+    let on_fm = powered
+        && (analog_only
+            || (state.is_streaming
+                && !synced
+                && state.analog_fallback_mode == AnalogFallbackMode::Automatic));
     let tuning_activity =
         rs.drag_freq.is_some() || rs.pending.is_some() || rs.seek.is_some() || retune_busy;
-    let carrier = carrier_db(state, 0.0)
-        .map(|(p, floor)| p - floor > SEEK_THRESHOLD_DB)
-        .unwrap_or(false);
+    let carrier = powered
+        && carrier_db(state, 0.0)
+            .map(|(p, floor)| p - floor > SEEK_THRESHOLD_DB)
+            .unwrap_or(false);
 
     draw_cabinet(ui, &painter, &xf, state, rs);
     update_eye(ui, state, rs);
@@ -852,6 +861,9 @@ fn draw_dial(
     // HD pilot lamp; reads FM whenever analog is what's playing.
     if on_fm {
         lamp(228.0, true, AMBER_LIGHT, "FM");
+    } else if state.analog_fallback_mode == AnalogFallbackMode::AnalogOnly {
+        // Radio off in Analog Only: still labelled FM, just dark.
+        lamp(228.0, false, AMBER_LIGHT, "FM");
     } else {
         lamp(228.0, synced, AMBER, "HD");
     }
@@ -1255,7 +1267,7 @@ fn draw_hd_lamps(
     } else {
         "Listen to analog FM only (HD off)"
     };
-    if lamp(99, 180.0, "FM", true, on_fm, !analog_only, fm_hover) {
+    if lamp(99, 180.0, "FM", state.is_streaming, on_fm, !analog_only, fm_hover) {
         commands.push(UiCommand::SetAnalogFallbackMode(
             AnalogFallbackMode::AnalogOnly,
         ));
@@ -1417,7 +1429,11 @@ fn draw_presets(
     busy: bool,
     commands: &mut Vec<UiCommand>,
 ) {
-    let active = tuned_preset(state, presets);
+    let active = if state.is_streaming || busy {
+        tuned_preset(state, presets)
+    } else {
+        None
+    };
     if rs.lit_preset.map(|(i, _)| i) != active {
         rs.lit_preset = active.map(|i| (i, Instant::now()));
     }
@@ -2168,6 +2184,10 @@ fn draw_spectrum_waterfall(
 ) {
     painter.rect_filled(spec_rect, xf.cr(3.0), GREY_900);
     painter.rect_filled(wf_rect, xf.cr(3.0), Color32::from_rgb(4, 5, 10));
+    if !state.is_streaming {
+        // Radio off: blank panes, no stale trace, waterfall or marker.
+        return;
+    }
     let p = painter.with_clip_rect(spec_rect);
 
     const DB_TOP: f32 = -10.0;
