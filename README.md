@@ -1,10 +1,16 @@
 # Cathedral
 
 A vintage cathedral-style HD Radio (NRSC-5) and FM receiver for the desktop.
-The whole window is one radio: a black cabinet with an ivory dial, a
+The whole window is one radio: a walnut cabinet with an ivory dial, a
 "Cathedral" script nameplate, incandescent preset keys, and a lower pane that
-shows the spectrum while you tune and switches to album art and weather or
-traffic maps once HD locks.
+shows the spectrum while you tune and switches to album art plus Weather,
+Traffic and Spectrum tabs once HD locks.
+
+<p align="center">
+  <img src="docs/cathedral-fm.png" width="380" alt="Cathedral tuned to an analog FM station, with the spectrum and waterfall">
+  &nbsp;
+  <img src="docs/cathedral-hd.png" width="380" alt="Cathedral locked on an HD Radio station, with album art and the Spectrum tab">
+</p>
 
 Works with RTL-SDR and SDRplay receivers on Windows (Linux packaging is
 inherited and not yet tested).
