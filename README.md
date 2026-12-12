@@ -12,6 +12,12 @@ Traffic and Spectrum tabs once HD locks.
   <img src="docs/cathedral-hd.png" width="380" alt="Cathedral locked on an HD Radio station, with album art and the Spectrum tab">
 </p>
 
+<p align="center">
+  <img src="docs/cathedral-black.png" width="380" alt="Cathedral with the wood turned off: black cabinet, grey speaker cloth and dark panel">
+  <br>
+  <em>Prefer it black? Turn the wood off in Settings → Display → Cabinet.</em>
+</p>
+
 Works with RTL-SDR and SDRplay receivers on Windows (Linux packaging is
 inherited and not yet tested).
 
