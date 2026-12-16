@@ -2061,6 +2061,7 @@ fn draw_maps(
             state,
             xf.r(355.0, 751.0, 220.0, 74.0),
             xf.r(355.0, 829.0, 220.0, 132.0),
+            Some(HD_TAB_HALF_SPAN_MHZ),
         );
         return;
     }
@@ -2149,7 +2150,7 @@ fn draw_spectrum(
     pane(painter, xf, xf.r(95.0, 705.0, 490.0, 265.0));
     let spec_rect = xf.r(105.0, 715.0, 470.0, 105.0);
     let wf_rect = xf.r(105.0, 825.0, 470.0, 137.0);
-    draw_spectrum_waterfall(ui, painter, xf, state, spec_rect, wf_rect);
+    draw_spectrum_waterfall(ui, painter, xf, state, spec_rect, wf_rect, None);
     let p = painter.with_clip_rect(spec_rect);
     let galley = p.layout_no_wrap(status.to_owned(), xf.font(13.0), AMBER_LIGHT);
     let origin = spec_rect.left_top() + vec2(xf.len(8.0), xf.len(6.0));
@@ -2171,9 +2172,15 @@ fn draw_spectrum(
     }
 }
 
+/// Half the span shown in the HD view's Spectrum tab: +/-300 kHz, so the
+/// station and its HD sidebands (about +/-200 kHz) fill most of the pane.
+const HD_TAB_HALF_SPAN_MHZ: f64 = 0.3;
+
 /// Spectrum trace over a scrolling waterfall, with the channel raster and
 /// the tuned-frequency marker. Used full width on analog stations and in
-/// the Spectrum tab of the HD view.
+/// the Spectrum tab of the HD view. `half_span_mhz` zooms in around the
+/// tuned frequency (the capture centre); None shows the whole capture.
+#[allow(clippy::too_many_arguments)]
 fn draw_spectrum_waterfall(
     ui: &mut Ui,
     painter: &egui::Painter,
@@ -2181,6 +2188,7 @@ fn draw_spectrum_waterfall(
     state: &mut AppState,
     spec_rect: Rect,
     wf_rect: Rect,
+    half_span_mhz: Option<f64>,
 ) {
     painter.rect_filled(spec_rect, xf.cr(3.0), GREY_900);
     painter.rect_filled(wf_rect, xf.cr(3.0), Color32::from_rgb(4, 5, 10));
@@ -2210,7 +2218,17 @@ fn draw_spectrum_waterfall(
     if has_data {
         // Channel raster with labels.
         let center = snap.center_freq_hz / 1e6;
-        let half = fs as f64 / 2.0 / 1e6;
+        let full_half = fs as f64 / 2.0 / 1e6;
+        // Visible half-span, and the matching slice of the FFT bins and
+        // waterfall texture (centred on the capture centre).
+        let half = half_span_mhz.map_or(full_half, |h| h.min(full_half));
+        let frac = (half / full_half) as f32;
+        let u0 = 0.5 - frac / 2.0;
+        let bin0 = ((u0 * FFT_SIZE as f32) as usize).min(FFT_SIZE - 1);
+        let bins = ((frac * FFT_SIZE as f32).round() as usize).clamp(1, FFT_SIZE - bin0);
+        // Label every 0.2 MHz line when there is room, else every other.
+        let step_px = (0.2 / (2.0 * half)) as f32 * spec_rect.width();
+        let label_every = if step_px >= xf.len(40.0) { 1 } else { 2 };
         let first = ((center - half - 87.9) / 0.2).ceil() as i32;
         let last = ((center + half - 87.9) / 0.2).floor() as i32;
         for k in first..=last {
@@ -2221,7 +2239,7 @@ fn draw_spectrum_waterfall(
                 [pos2(x, spec_rect.top()), pos2(x, spec_rect.bottom())],
                 xf.stroke(0.6, GREY_800),
             );
-            if k % 2 == 0 {
+            if k % label_every == 0 {
                 p.text(
                     pos2(x, spec_rect.bottom() - xf.len(2.0)),
                     Align2::CENTER_BOTTOM,
@@ -2233,14 +2251,16 @@ fn draw_spectrum_waterfall(
         }
         // Trace + fill.
         let spec = &snap.spectrum_db;
-        let cols = (spec_rect.width().round() as usize).clamp(64, FFT_SIZE);
+        let cols = (spec_rect.width().round() as usize).clamp(64, bins.max(64)).min(bins);
         let fill = Color32::from_rgba_unmultiplied(55, 138, 221, 90);
         let mut mesh = Mesh::default();
         let mut line = Vec::with_capacity(cols);
         for i in 0..cols {
             let x = spec_rect.left() + i as f32 / (cols as f32 - 1.0) * spec_rect.width();
-            let b0 = i * FFT_SIZE / cols;
-            let b1 = ((i + 1) * FFT_SIZE / cols).max(b0 + 1).min(FFT_SIZE);
+            let b0 = bin0 + i * bins / cols;
+            let b1 = (bin0 + (i + 1) * bins / cols)
+                .max(b0 + 1)
+                .min(FFT_SIZE);
             let peak = spec[b0..b1]
                 .iter()
                 .cloned()
@@ -2303,7 +2323,7 @@ fn draw_spectrum_waterfall(
             let mut mesh = Mesh::with_texture(tex.id());
             mesh.add_rect_with_uv(
                 wf_rect,
-                Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
+                Rect::from_min_max(pos2(u0, 0.0), pos2(u0 + frac, 1.0)),
                 Color32::WHITE,
             );
             painter.add(Shape::mesh(mesh));
